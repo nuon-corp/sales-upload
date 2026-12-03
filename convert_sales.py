@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-11-13 15:23'
+RULES_VERSION = '2026-12-03 13:10'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -316,10 +316,26 @@ def parse_ohouse(wb, bk):
     rows = list(ws.iter_rows(values_only=True))
     hi = find_header(rows, '주문옵션번호', '상품명')
     h = header_index(rows[hi])
-    # 원본 헤더가 '상품 판매가'부터 한 칸씩 밀려 있음 → 값은 각 헤더 오른쪽 칸
-    def col(prefix):
-        return next(i for k, i in h.items() if k.replace('\n', '').startswith(prefix)) + 1
-    c_base, c_ship, c_asm, c_fee = col('정산 기준금액'), col('배송비'), col('조립비'), col('수수료')
+    # 경영지원팀 가공 파일은 '상품 판매가'부터 제목이 값보다 한 칸 밀려 있고, 원본(raw)은 제목과 값이 맞음.
+    # 정산 기준금액 + 배송비 + 조립비 − 수수료 = 주문 정산금액 이 맞는 쪽으로 자동 판단 (12/03)
+    def col0(prefix):
+        return next(i for k, i in h.items() if k.replace('\n', '').startswith(prefix))
+    def fits(shift):
+        ok = bad = 0
+        for r in rows[hi + 1:]:
+            if r[h['구분']] != '주문정산':
+                continue
+            try:
+                v = [num(r[col0(p) + shift]) for p in ('정산 기준금액', '배송비', '조립비', '수수료', '주문 정산금액')]
+            except (IndexError, StopIteration):
+                return -1
+            if v[0] + v[1] + v[2] - v[3] == v[4] and v[0]:
+                ok += 1
+            else:
+                bad += 1
+        return ok - bad
+    shift = 0 if fits(0) > fits(1) else 1   # 판단 못 하면 예전(가공 파일) 방식
+    c_base, c_ship, c_asm, c_fee = (col0(p) + shift for p in ('정산 기준금액', '배송비', '조립비', '수수료'))
     ship_in_items = 0
     for r in rows[hi + 1:]:
         if r[h['구분']] != '주문정산':
@@ -1497,7 +1513,7 @@ CHANNEL_LIST = [
 
 # 원본(raw) 파일로 아직 검증 안 한 매출처 — 화면 왼쪽 목록에 '원본 확인 중' 표시.
 # 원본으로 확인이 끝나면 여기서 이름을 지우면 됨.
-RAW_PENDING = {'오늘의집', 'CJ온스타일'}   # 공영·우리홈쇼핑은 9월 원본으로 확인 완료(11/12)
+RAW_PENDING = {'CJ온스타일'}   # 공영·우리홈쇼핑 9월 원본(11/12), 오늘의집 11월 원본(12/03) 확인 완료
 
 # 원본으로 규칙은 만들었지만 경영지원팀 업로드 기준과 아직 대조 못 한 매출처 — '경영지원팀 확인 중' 표시.
 RULE_PENDING = {'알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
