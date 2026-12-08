@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-08 13:53'
+RULES_VERSION = '2026-12-08 15:21'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -165,6 +165,12 @@ def sheet(wb, prefix, *need):
                  and all(has(sheet_words(s), k) for k in need)), None)
 
 
+def shift_vat(rows, diff):
+    """부가세 차이를 첫 줄에서 보정 (공급가 ∓, 부가세 ±). 첫 줄이 너무 작으면 그다음 충분히 큰 줄."""
+    row = next((x for x in rows if abs(x[2]) >= 10 * abs(diff)), rows[0])
+    row[3] += diff; row[2] -= diff
+
+
 class Book:
     """업로드 파일 한 개 분량 (시트별 행 목록)."""
     def __init__(self):
@@ -225,7 +231,7 @@ class Book:
         s_sup, s_vat = sum(x[2] for x in rows), sum(x[3] for x in rows)
         diff = t_vat - s_vat
         if diff and s_sup + s_vat == t_sup + t_vat and abs(diff) <= len(rows):
-            rows[0][3] += diff; rows[0][2] -= diff
+            shift_vat(rows, diff)
             self.info.append(f'매출 시트 부가세를 부가세 시트와 맞춤 (첫 줄에서 {diff:+}원 보정)')
 
 
@@ -845,7 +851,7 @@ def parse_pointmall(wb, bk):
         rows_ = bk.rows[sheet_name]
         diff = target_vat - sum(x[3] for x in rows_)
         if diff and rows_:
-            rows_[0][3] += diff; rows_[0][2] -= diff     # 경영지원팀 방식: 첫 줄에서 공급가 ∓, 부가세 ±
+            shift_vat(rows_, diff)     # 경영지원팀 방식: 첫 줄에서 공급가 ∓, 부가세 ±
             bk.info.append(f'{what} 부가세를 합계 기준으로 맞춤 (첫 줄에서 부가세 {diff:+}원 보정)')
     fit('수수료', sum(x[2] + x[3] for x in bk.rows['수수료']) // 11, '수수료')
     if ship:
@@ -1876,6 +1882,70 @@ def write_item_register(out):
 
 
 
+# ── 국세청 매입 세금계산서로 수수료 부가세 맞추기 ─────────────────────────
+# 아마란스가 끌어오는 국세청 매입 세금계산서 엑셀을 같이 넣으면, 수수료 시트 합계(공급가+부가세)와
+# 합계금액이 같은 세금계산서를 찾아 수수료 시트 부가세를 그 세액과 같게 첫 줄에서 맞춤 (경영지원팀 12/08).
+# 부가세대급금은 수수료 시트 부가세로 만들어지므로 세금계산서와 1원까지 같아야 함.
+_invoices = {'rows': [], 'files': []}
+
+
+def is_invoice_list(wb):
+    ws = wb.worksheets[0]
+    for r in ws.iter_rows(max_row=3, values_only=True):
+        cells = [str(c).strip() for c in r if c is not None]
+        if all(h in cells for h in ('거래처명', '공급가액', '세액', '합계금액', '작성일')):
+            return True
+    return False
+
+
+def read_invoices(wb):
+    ws = wb.worksheets[0]
+    rows = list(ws.iter_rows(values_only=True))
+    hi = next(i for i, r in enumerate(rows[:3]) if r and '합계금액' in [str(c).strip() for c in r if c is not None])
+    h = {str(c).strip(): j for j, c in enumerate(rows[hi]) if c is not None}
+    n = 0
+    for r in rows[hi + 1:]:
+        if not r or r[h['합계금액']] in (None, ''):
+            continue
+        if '구분' in h and r[h['구분']] not in (None, '', '매입'):
+            continue
+        _invoices['rows'].append({'name': str(r[h['거래처명']] or ''), 'date': str(r[h['작성일']] or '')[:10],
+                                  'sup': num(r[h['공급가액']]), 'vat': num(r[h['세액']]), 'total': num(r[h['합계금액']]),
+                                  'item': str(r[h['대표품목']] or '') if '대표품목' in h else '', 'used': False})
+        n += 1
+    return n
+
+
+def _corp(t):
+    return re.sub(r'\(주\)|（주）|㈜|주식회사|유한책임회사|유한회사|\s|\(|\)|（|）', '', t)
+
+
+def apply_invoice(ch, bk):
+    """수수료 합계와 합계금액이 같은 세금계산서로 수수료 시트 부가세 맞춤."""
+    if not _invoices['rows'] or not bk.rows['수수료']:
+        return
+    rows = bk.rows['수수료']
+    total = sum(x[2] + x[3] for x in rows)
+    if not total:
+        return
+    cands = [v for v in _invoices['rows'] if v['total'] == total and not v['used']]
+    if len(cands) > 1:   # 같은 금액이 여럿이면 거래처명이 매출처명과 겹치는 것
+        names = [_corp(n) for n, rule, _ in CHANNEL_LIST if rule == ch] + [_corp(ch)]
+        named = [v for v in cands if any(_corp(v['name'])[:2] in n or n[:2] in _corp(v['name']) for n in names if n)]
+        cands = named or cands
+    if len(cands) != 1:
+        bk.info.append(f'세금계산서 중 수수료 합계({total:,}원)와 같은 게 ' + ('여러 개라 못 고름' if cands else '없음') + ' — 수수료 부가세는 그대로')
+        return
+    v = cands[0]
+    v['used'] = True
+    diff = v['vat'] - sum(x[3] for x in rows)
+    if diff:
+        shift_vat(rows, diff)
+        bk.info.append(f"수수료 부가세를 세금계산서와 맞춤 — {v['name']} {v['date']} '{v['item'][:20]}' 공급가 {v['sup']:,} / 세액 {v['vat']:,} (첫 줄 {diff:+}원)")
+    else:
+        bk.info.append(f"수수료가 세금계산서와 같음 — {v['name']} '{v['item'][:20]}' 공급가 {v['sup']:,} / 세액 {v['vat']:,}")
+
+
 def write(out, bk):
     """아마란스 업로드 양식 그대로: 1~3행 유지, 4행(샘플) 비우고 5행부터 데이터. 합계 행은 넣지 않음(데이터로 읽힐 수 있어서)."""
     shutil.copyfile(TEMPLATE, out)
@@ -1943,6 +2013,7 @@ def run_one(path, out_dir, extra, preloaded=None, companions=None):
         elif ch in RAW_PENDING:
             bk.notes.append('원본 금액과는 맞아요 — 확인해 주세요')
         apply_items(ch, bk)
+        apply_invoice(ch, bk)
         bk.finalize()
         base = os.path.splitext(os.path.basename(path))[0]
         chl = f'{ch}({bk.label})' if bk.label else ch   # 화면 표시용 (카카오는 판매자번호로 브랜드 표시)
@@ -1969,11 +2040,19 @@ def run_batch(paths, out_dir, extra, on_result=None, on_progress=None):
     """여러 파일을 한 번에. 보조 파일(예: 11번가 부가세신고내역)은 같은 기간의 본 파일에 자동으로 붙임."""
     scanned, results = {}, {}
     _items['by_tr'], _items['files'], _items['new'] = {}, [], []
+    _invoices['rows'], _invoices['files'] = [], []
     for i, p in enumerate(paths, 1):
         if on_progress:
             on_progress(i, len(paths), p, '읽는 중')
         try:
             wb0 = load_book(p)
+            if is_invoice_list(wb0):                # 같이 올린 국세청 매입 세금계산서
+                n = read_invoices(wb0)
+                _invoices['files'].append(p)
+                r = new_result(p)
+                r.update(status='보조', channel='세금계산서', message=f'매입 세금계산서 {n}건 — 수수료 부가세 맞추기에 사용')
+                results[p] = r
+                continue
             if is_itemlist(wb0):                    # 같이 올린 아마란스 품목리스트
                 n = read_itemlist(wb0, _items['by_tr'])
                 _items['files'].append(p)

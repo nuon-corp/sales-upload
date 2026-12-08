@@ -111,6 +111,14 @@
   .steps li + li::before { content: ""; width: 18px; height: 1px; background: var(--line); margin-right: 4px; }
 
   /* ── 파일 놓는 곳 ── */
+  .files { margin: 12px 0 2px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .files div { border: 1px solid var(--line, #eadfd4); border-radius: 10px; padding: 10px 12px; font-size: 12.5px; line-height: 1.5; }
+  .files div b { display: block; font-size: 13px; margin-bottom: 2px; }
+  .files .must b { color: var(--accent); }
+  .files em { font-style: normal; font-size: 11px; padding: 1px 6px; border-radius: 6px; margin-left: 4px;
+              background: var(--accent-soft); color: var(--accent); }
+  .files .opt em { background: transparent; border: 1px solid var(--line, #eadfd4); color: inherit; opacity: .75; }
+  @media (max-width: 760px) { .files { grid-template-columns: 1fr; } }
   #drop { border: 2px dashed #f2c9a5; border-radius: 14px; padding: 34px 16px; text-align: center; cursor: pointer;
           background: linear-gradient(180deg, transparent, var(--accent-soft));
           transition: background .15s, border-color .15s, transform .15s; outline: none; }
@@ -226,7 +234,7 @@
     <h2>매출처 변환 현황</h2>
     <p class="sub" id="chcount">불러오는 중…</p>
     <div class="meter"><i id="chbar"></i></div>
-    <p class="guide">매출처별로 <b>파일 한 개</b>로 만들어 올려 주세요. 부가세 내역처럼 따로 받은 자료는 같은 파일에 시트로 넣으면 돼요. 아마란스 <b>품목리스트</b>를 같이 넣으면 상품명이 등록 품목과 맞는지 미리 확인해 드려요.</p>
+    <p class="guide">매출처별로 <b>파일 한 개</b>로 만들어 올려 주세요. 부가세 내역처럼 따로 받은 자료는 같은 파일에 시트로 넣으면 돼요.</p>
     <div class="side-scroll">
       <ul id="chlist"></ul>
       <p class="foot">'아직 안 됨' 매출처 파일은 '건너뜀'으로 표시돼요. 원본 파일을 전산 담당자에게 보내 주세요.<br>노란 표시가 있는 곳은 아직 검증 전이라 결과를 꼭 대조해 주세요.</p>
@@ -244,8 +252,13 @@
       <div class="ico" aria-hidden="true">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
       </div>
-      <strong>채널 정산 엑셀을 여기에 끌어다 놓거나 클릭해서 선택하세요</strong>
-      <span>매출처별 파일 한 개씩 · .xlsx · .xls · .csv 여러 개 가능 · 파일명은 상관없고 내용으로 채널을 인식해요</span>
+      <strong>아래 ①~③ 파일을 한꺼번에 여기에 끌어다 놓거나 클릭해서 선택하세요</strong>
+      <span>.xlsx · .xls · .csv 여러 개 가능 · 파일명·순서 상관없이 내용으로 알아서 구분해요</span>
+    </div>
+    <div class="files" aria-label="올릴 파일">
+      <div class="must"><b>① 매출처 정산 파일 <em>필수</em></b>매출처별로 한 파일씩. 부가세 내역처럼 따로 받은 자료는 같은 파일에 시트로 넣기</div>
+      <div class="opt"><b>② 국세청 매입 세금계산서 <em>선택</em></b>아마란스에서 받은 한 달 치 그대로 → 수수료 부가세를 세금계산서와 맞춰 줌</div>
+      <div class="opt"><b>③ 아마란스 품목리스트 <em>선택</em></b>품목관리에서 받은 파일 → 상품명이 등록 품목과 맞는지 확인, 없는 품목은 등록 양식으로</div>
     </div>
     <input type="file" id="picker" multiple accept=".xlsx,.xlsm,.xls,.csv" hidden>
     <div class="bar">
