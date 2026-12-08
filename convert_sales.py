@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-08 11:33'
+RULES_VERSION = '2026-12-08 13:09'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -789,33 +789,43 @@ def parse_toss(wb, bk):
 # ── 포인트·PG 결제 입점몰 (요약/목록 시트) ─────────────────────────────
 POINTMALL_NAME = '(주) 엘지씨엔에스'   # 복지몰(포인트·PG 결제) 입점 정산
 POINTMALL_TAX = {'포인트총액': '14', 'PG총액': '17'}
+POINTMALL_DISC_TAX = '14'   # 운용사 부담 할인분 부가세 과세구분 (확인 필요)
 
 
 def parse_pointmall(wb, bk):
-    """입점사 정산 '목록' 시트: 매출 = 판매가총액 + 배송비총액 − 할인총액(= 포인트총액 + PG총액)
-    수수료 = 판매사수수료 − (할인총액 − 쿠폰(입점사부담))  → 매출 − 수수료 = 대금지급액"""
+    """입점사 정산 '목록' 시트 (경영지원팀 12/08 재요청)
+    매출 = 판매가총액(M열), 수수료 = 판매사수수료(총액)(S열)  → 매출 − 수수료 = 대금지급액
+    할인총액은 운용사(복지몰) 부담이라 우리 매출·수수료에 영향 없음.
+    부가세 = 포인트총액 14 / PG총액 17 / 운용사 부담 할인 14 (합계 = 판매가총액)"""
     ws = sheet(wb, '목록', '주문상품요약', '판매사수수료(총액)') or first_sheet(wb)
     rows = list(ws.iter_rows(values_only=True))
     hi = find_header(rows, '판매가총액', '판매사수수료(총액)')
     h = header_index(rows[hi])
     g = lambda r, k: num(r[h[k]]) if k in h else 0
-    plat_disc = 0
+    plat_disc = ship = 0
     for r in rows[hi + 1:]:
         if not r or r[h['입점사']] in (None, ''):
             continue
         name = r[h['주문상품요약']] or '상품'
-        sale = g(r, '판매가총액') + g(r, '배송비총액') - g(r, '할인총액')
+        sale = g(r, '판매가총액')
         pdisc = g(r, '할인총액') - g(r, '쿠폰(입점사부담)')
         bk.add_gross('매출', None, name, sale)
-        bk.add_gross('수수료', None, name, g(r, '판매사수수료(총액)') - pdisc)
+        bk.add_gross('수수료', None, name, g(r, '판매사수수료(총액)'))
         for col, code in POINTMALL_TAX.items():
             if g(r, col):
                 bk.add_tax_gross(code, g(r, col))
-        if abs(sale - g(r, '포인트총액') - g(r, 'PG총액')) > 0:
-            bk.notes.append(f"결제금액(포인트+PG)과 매출이 다른 행: {str(name)[:20]}")
+        if pdisc:
+            bk.add_tax_gross(POINTMALL_DISC_TAX, pdisc)
+        if g(r, '포인트총액') + g(r, 'PG총액') + pdisc != sale:
+            bk.notes.append(f"포인트+PG+운용사 할인과 판매가총액이 다른 행: {str(name)[:20]}")
+        if g(r, '쿠폰(입점사부담)'):
+            bk.notes.append(f"입점사 부담 쿠폰이 있는 행 (매출에서 안 뺌 — 확인 필요): {str(name)[:20]}")
         plat_disc += pdisc
+        ship += g(r, '배송비총액')
+    if ship:
+        bk.notes.append(f'배송비총액 {ship:,}원은 매출에 넣지 않음 (판매가총액만) — 확인 필요')
     if plat_disc:
-        bk.info.append(f'운용사 부담 할인 {plat_disc:,}원은 매출·수수료에서 차감')
+        bk.info.append(f'운용사 부담 할인 {plat_disc:,}원은 매출·수수료에서 빼지 않음 · 부가세 시트는 14(건별)로 넣음')
 
 
 # ── 수기 추가 시트 ('추가') ─────────────────────────────────────────
@@ -1561,7 +1571,7 @@ CHANNEL_LIST = [
 RAW_PENDING = {'CJ온스타일'}   # 공영·우리홈쇼핑 9월 원본(11/12), 오늘의집 11월 원본(12/03) 확인 완료
 
 # 원본으로 규칙은 만들었지만 경영지원팀 업로드 기준과 아직 대조 못 한 매출처 — '경영지원팀 확인 중' 표시.
-RULE_PENDING = {'카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
+RULE_PENDING = {POINTMALL_NAME, '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
 
 # 변환 규칙은 있지만 화면 목록에서 숨길 것
 CHANNEL_HIDE = {'NS홈쇼핑'}
