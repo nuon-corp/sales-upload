@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-03 13:10'
+RULES_VERSION = '2026-12-08 11:33'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -176,15 +176,18 @@ class Book:
         self.companions = {}   # 함께 올린 보조 파일 (예: 11번가 부가세신고내역) {키: [(파일명, 시트)]}
         self.used = set()      # 실제로 사용한 보조 파일 이름
         self.label = ''        # 채널 안 구분(브랜드 등) — 결과 파일명·화면에 붙음
+        self.item_check = None # 품목리스트 확인 결과 → '원본파일명_품목확인.xlsx'
 
-    def add(self, sheet_name, code, name, sup, vat):
+    def add(self, sheet_name, code, name, sup, vat, key=None):
+        """key: 결과 파일엔 안 쓰는 상품번호 — 품목리스트 확인용 (상품코드 칸을 비우는 매출처용)."""
         if sup == 0 and vat == 0:
             return
         code = '' if code in (None, '-') else str(code).strip()
-        self.rows[sheet_name].append([code, str(name or '').strip(), int(sup), int(vat)])
+        key = '' if key in (None, '-') else str(key).strip()
+        self.rows[sheet_name].append([code, str(name or '').strip(), int(sup), int(vat), key or code])
 
-    def add_gross(self, sheet_name, code, name, total, taxable=True):
-        self.add(sheet_name, code, name, *split_vat(total, taxable))
+    def add_gross(self, sheet_name, code, name, total, taxable=True, key=None):
+        self.add(sheet_name, code, name, *split_vat(total, taxable), key=key)
 
     def add_tax(self, tax_code, sup, vat):
         self.tax[tax_code][0] += sup; self.tax[tax_code][1] += vat
@@ -344,8 +347,11 @@ def parse_ohouse(wb, bk):
             ship_in_items += num(r[c_ship])
         pay = num(r[c_base]) + num(r[c_ship]) + num(r[c_asm])
         code = None   # 경영지원팀 방식: 상품코드 비움
-        bk.add_gross('매출', code, r[h['상품명']], pay)
-        bk.add_gross('수수료', code, r[h['상품명']], num(r[c_fee]))
+        key = opt_code.get(str(r[h['주문옵션번호']]))   # 품목 확인용 상품번호 (결과 파일엔 안 씀)
+        if '배송비' in str(r[h['상품명']] or ''):
+            key = None                                     # 배송비 행은 이름 맞추기 대상 아님
+        bk.add_gross('매출', code, r[h['상품명']], pay, key=key)
+        bk.add_gross('수수료', code, r[h['상품명']], num(r[c_fee]), key=key)
     if ship_in_items:
         bk.notes.append(f'배송비 확인: 상품 행에 배송비 {ship_in_items:,}원이 있어 해당 상품 매출에 포함함 — 따로 빼야 하는지 확인')
     for name, amt in discounts:   # 오늘의집 부담 할인: 결제금액·수수료 같은 금액만큼 감소
@@ -592,10 +598,11 @@ KAKAO_VAT_COLS = {'카드': '17', '현금': '31', '휴대폰': '14', '기타': '
 
 
 def parse_kakao(wb, bk):
-    """카카오 정산(판매자번호별) + 부가세 파일(같은 판매자번호).
-    톡스토어: 매출 = 정산기준금액 + 선불배송비 + 반품배송비 − 수수료차감금액(부가세 파일) → 부가세 파일 과세매출과 일치
-              수수료 = 수수료합계 + 큐레이터 서비스수수료 − 수수료차감금액
-    선물하기: 부가세 파일에 없음 → 매출 = 정산기준금액 + 배송비, 수수료 = 수수료합계 (확인 필요)"""
+    """카카오 정산(판매자번호별) + 부가세 파일(같은 판매자번호) — 톡스토어·선물하기 같은 방식.
+    매출 = 정산기준금액 + 선불배송비 + 반품배송비 − 수수료차감금액(부가세 파일, 카카오 부담 할인) → 부가세 파일 과세매출과 일치
+    수수료 = 수수료합계 + 큐레이터 서비스수수료 − 수수료차감금액
+    부가세 = 부가세 파일의 카드 17 / 현금 31 / 휴대폰·기타 14
+    부가세 파일이 없으면 결제수단으로 과세구분 추정 (선물하기 12/08: 선물하기 부가세 시트 받아서 같은 방식 확인)"""
     ws = next(w for w in wb if has(sheet_words(w), '판매정산금액'))
     rows = list(ws.iter_rows(values_only=True))
     hi = find_header(rows, '판매정산금액', '정산기준금액', '판매자번호')
@@ -626,11 +633,11 @@ def parse_kakao(wb, bk):
             if r[vh['주문번호']] not in (None, ''):
                 deduct[str(r[vh['주문번호']]).split('.')[0]] += num(r[vh['수수료차감금액']])
         bk.used.add(fname)
-        bk.info.append(f'톡스토어 부가세: {fname} 사용')
+        bk.info.append(f'부가세: {fname} 사용')
     else:
-        bk.notes.append('톡스토어 부가세 자료 없음 — 결제수단으로 과세구분을 추정함. 부가세 자료를 같은 파일에 시트로 넣어 주세요')
+        bk.notes.append('카카오 부가세 자료 없음 — 결제수단으로 과세구분을 추정함. 부가세 자료(톡스토어·선물하기 각각)를 같은 파일에 시트로 넣어 주세요')
 
-    tok_sale = gift_disc = gift_sale = gift_n = 0
+    total = gift_disc = gift_sale = gift_n = 0
     done_orders = set()
     for r in data:
         is_ship = r[h['정산구분']] == '배송비'
@@ -640,19 +647,21 @@ def parse_kakao(wb, bk):
         sale = g(r, '정산기준금액') + g(r, '선불배송비') + g(r, '반품배송비')
         fee = g(r, '수수료합계') + g(r, '큐레이터 서비스수수료')
         gift = r[h['채널']] != '카카오톡 스토어'
-        if not gift and order and order not in done_orders:
+        if vat and order and order not in done_orders:
             sale -= deduct.get(order, 0)
             fee -= deduct.get(order, 0)
             done_orders.add(order)
         bk.add_gross('매출', code, name, sale)
         bk.add_gross('수수료', code, name, fee)
-        if gift or not vat:
+        if not vat:
             bk.add_tax_gross(KAKAO_PAY_TO_TAX.get(str(r[h['결제수단']]).strip(), DEFAULT_TAX), sale)
+            if gift:
+                gift_disc += g(r, '카카오할인금액합계')
         if gift:
-            gift_disc += g(r, '카카오할인금액합계')
             gift_sale += sale; gift_n += 1
-        else:
-            tok_sale += sale
+        total += sale
+    if gift_n:
+        bk.info.append(f'선물하기 {gift_n}건 ({gift_sale:,}원) 포함')
     if vat:
         fname, vh, vdata = vat
         for col, tcode in KAKAO_VAT_COLS.items():
@@ -661,14 +670,49 @@ def parse_kakao(wb, bk):
         vtot = sum(num(r[vh['과세매출금액']]) for r in vdata)
         if any(num(r[vh['면세매출금액']]) for r in vdata):
             bk.notes.append('카카오 부가세 파일에 면세매출이 있음 — 처리 규칙 확인 필요')
-        if vtot != tok_sale:
-            bk.notes.append(f'톡스토어 매출({tok_sale:,})과 부가세 파일 과세매출({vtot:,})이 다름 — 같은 판매자·기간 파일인지 확인')
-    if gift_n:
-        msg = (f'선물하기 부가세 자료 없음 ({gift_n}건, {gift_sale:,}원) — 결제수단으로 과세구분 추정 '
-               f'(카드 17 / 현금·무통장·포인트 31 / 휴대폰 14)')
-        if gift_disc:
-            msg += f', 카카오할인 {gift_disc:,}원은 빼지 않음'
-        bk.notes.append(msg + '. 선물하기 부가세 자료를 같은 파일에 시트로 넣어 주세요')
+        if vtot != total:
+            bk.notes.append(f'매출({total:,})과 부가세 파일 과세매출({vtot:,})이 다름 — 같은 판매자·기간 파일인지 확인')
+    elif gift_disc:
+        bk.notes.append(f'카카오할인 {gift_disc:,}원은 빼지 않음 (부가세 자료가 있어야 뺄 수 있음)')
+
+
+# ── 카카오 톡체크아웃 (자사몰) ─────────────────────────────────────────
+def parse_kakao_checkout(wb, bk):
+    """카카오 톡체크아웃 정산내역 + 부가세 시트(같은 파일).
+    매출 = 결제금액(부가세 포함, 주 결제 + 포인트) → 부가세 시트 과세매출금액과 일치
+    수수료 = 수수료(주 결제수수료 + 포인트 결제수수료, 부가세 포함으로 봄 — 확인 필요)
+    부가세 = 부가세 시트의 신용카드 17 / 현금영수증 31 / 휴대폰·기타 14"""
+    ws = next(w for w in wb if has(sheet_words(w), '정산 예정금액'))
+    rows = list(ws.iter_rows(values_only=True))
+    hi = find_header(rows, '정산 예정금액', '결제금액', '상품명')
+    h = header_index(rows[hi])
+    total = fee_t = 0
+    for r in rows[hi + 1:]:
+        if not r or r[h['상품주문번호']] in (None, ''):
+            continue
+        sale, fee = num(r[h['결제금액']]), -num(r[h['수수료']])
+        name = r[h['상품명']] or '배송비'
+        bk.add_gross('매출', None, name, sale)
+        bk.add_gross('수수료', None, name, fee)
+        total += sale; fee_t += fee
+    vws = next((w for w in wb if has(sheet_words(w), '과세매출금액') and has(sheet_words(w), '현금영수증')), None)
+    if vws is None:
+        bk.notes.append('톡체크아웃 부가세 시트 없음 — 부가세 시트를 같은 파일에 넣어 주세요')
+        bk.add_tax_gross('17', total)
+        return
+    vrows = list(vws.iter_rows(values_only=True))
+    vi = find_header(vrows, '과세매출금액', '현금영수증')
+    vh = header_index(vrows[vi])
+    vdata = [r for r in vrows[vi + 1:] if r and r[vh['과세매출금액']] not in (None, '')]
+    for col, tcode in {'신용카드': '17', '현금영수증': '31', '휴대폰': '14', '기타': '14'}.items():
+        if col in vh:
+            bk.add_tax_gross(tcode, sum(num(r[vh[col]]) for r in vdata))
+    vtot = sum(num(r[vh['과세매출금액']]) for r in vdata)
+    if any(num(r[vh['면세매출금액']]) for r in vdata if '면세매출금액' in vh):
+        bk.notes.append('부가세 시트에 면세매출이 있음 — 처리 규칙 확인 필요')
+    if vtot != total:
+        bk.notes.append(f'매출({total:,})과 부가세 시트 과세매출({vtot:,})이 다름 — 확인 필요')
+    bk.info.append(f"부가세: '{vws.title}' 시트 사용 · 수수료 {fee_t:,}원(부가세 포함으로 봄)")
 
 
 # ── 토스쇼핑 ──────────────────────────────────────────────────────────
@@ -1483,7 +1527,8 @@ CHANNEL_LIST = [
     ('알리익스프레스코리아 유한회사_튼튼백서', None, ''),
     ('네이버파이낸셜(주)_튼튼백서', 'API', ''),
     ('(주)카카오_살림백서(카카오톡스토어)', '카카오', ''),
-    ('(주)카카오_살림백서(선물하기)', None, '카카오 파일에 섞여 들어옴 · 분리·부가세 확인 필요'),
+    ('(주)카카오_살림백서(선물하기)', '카카오', '선물하기 부가세 시트 같이 넣기'),
+    ('(주)카카오_살림백서(톡체크아웃)', '카카오 톡체크아웃', '자사몰 톡체크아웃'),
     ('네이버페이(살림백서)_np_hsuwx956659', None, ''),
     ('네이버페이(살림백서_np_fvctr791550)', None, ''),
     ('(주) 엘지씨엔에스', '(주) 엘지씨엔에스', ''),
@@ -1516,7 +1561,7 @@ CHANNEL_LIST = [
 RAW_PENDING = {'CJ온스타일'}   # 공영·우리홈쇼핑 9월 원본(11/12), 오늘의집 11월 원본(12/03) 확인 완료
 
 # 원본으로 규칙은 만들었지만 경영지원팀 업로드 기준과 아직 대조 못 한 매출처 — '경영지원팀 확인 중' 표시.
-RULE_PENDING = {'알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
+RULE_PENDING = {'카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
 
 # 변환 규칙은 있지만 화면 목록에서 숨길 것
 CHANNEL_HIDE = {'NS홈쇼핑'}
@@ -1533,6 +1578,7 @@ CHANNELS = [
     ('롯데ON', lambda w: has(w, '정산대상판매금액') and has(w, '판매자상품명'), parse_lotteon),
     ('11번가', lambda w: has(w, '판매금액합계') and has(w, '공제금액합계') and has(w, '할인쿠폰이용료'), parse_11st),
     ('카카오', lambda w: has(w, '판매정산금액') and has(w, '카카오할인금액합계'), parse_kakao),
+    ('카카오 톡체크아웃', lambda w: has(w, '정산 예정금액') and has(w, '주 결제수수료') and has(w, '포인트 결제수수료'), parse_kakao_checkout),
     ('토스쇼핑', lambda w: has(w, '수수료 기준금액') and has(w, '토스 부담 할인 금액'), parse_toss),
     ('알리익스프레스', lambda w: has(w, '비용 항목명') and has(w, '수수료 항목명') and has(w, '총액(KRW)'), parse_ali),
     ('삼성웰스토리', lambda w: has(w, '최종매입공급금액') and has(w, '최종매입VAT'), parse_welstory),
@@ -1563,6 +1609,237 @@ CLEAR_FROM = 4   # 양식 4행(샘플 행)부터 지움 — 아마란스는 4행
 DATA_START = 5   # 1~3행(한글 제목 / 영문 필드명 / 타입 설명) 유지, 4행 빈 줄, 5행부터 데이터
 
 
+# ── 상품명 비교 도구 ────────────────────────────────────────────────────
+NAME_MAX = 100    # 결과 파일 상품명 최대 길이 (write와 같게)
+NAME_BRANDS = ('살림백서', '아우페', '헤디안', '프로클', '튼튼백서')
+SIMILAR_MIN = 0.5   # 이름 비슷한 정도(0~1)가 이보다 낮으면 다른 상품으로 봄
+
+
+def looks_different(a, b):
+    """같은 상품코드인데 다른 상품으로 바뀐 것 같은지: 브랜드가 아예 다르거나, 이름이 절반 넘게 다름."""
+    import difflib
+    ba = {x for x in NAME_BRANDS if x in a}
+    bb = {x for x in NAME_BRANDS if x in b}
+    if ba and bb and not (ba & bb):
+        return True
+    norm = lambda t: re.sub(r'[\s\[\]()/,+·_-]', '', t)
+    return difflib.SequenceMatcher(None, norm(a), norm(b)).ratio() < SIMILAR_MIN
+
+
+def write_item_check(out, ch, check):
+    """원본파일명_품목확인.xlsx — 확인필요(이름이 많이 다름) / 이름변경 / 미등록품목."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = '이름변경'
+    ws.append(['상품코드', '원래 상품명(SCM)', '바꾼 상품명(아마란스 등록 이름)', '줄 수'])
+    for r in check['changed']:
+        ws.append(r)
+    sheets = [(ws, (16, 60, 60, 8))]
+    if check['suspect']:
+        w = wb.create_sheet('확인필요', 0)
+        w.append(['상품코드', '이번 상품명(SCM, 그대로 둠)', '아마란스 등록 이름', '줄 수'])
+        for r in check['suspect']:
+            w.append(r)
+        w.append([])
+        w.append(['같은 상품이면: 업로드 후 미매핑 화면에서 등록 품목에 연결 / 다른 상품이면: 미매핑 화면에서 신규 등록'])
+        sheets.append((w, (16, 60, 60, 8)))
+    if check['new']:
+        w = wb.create_sheet('미등록품목')
+        w.append(['상품코드', '상품명 (아마란스에 없음)', '줄 수', '프로젝트코드(추정)', '프로젝트명(추정)',
+                  '추정에 쓴 등록 품목', '비슷한 정도(0~1)'])
+        for r in check['new']:
+            w.append(r)
+        w.append([])
+        w.append(['미매핑 화면에서 등록하거나, 상태줄 [품목등록] 파일(품목 일괄 업로드 양식)로 한꺼번에 올리세요. 프로젝트는 비슷한 등록 품목을 보고 넣은 추정값이라 확인 필요 — 비슷한 정도가 0.6 미만이면 비워 둠.'])
+        sheets.append((w, (16, 70, 8, 14, 28, 70, 10)))
+    if not check['changed']:
+        wb.remove(ws)
+    for w, widths in sheets:
+        for c, wd in zip('ABCDEFG', widths):
+            w.column_dimensions[c].width = wd
+    wb.save(out)
+    return out
+
+
+# ── 아마란스 품목리스트로 상품명 확인 ──────────────────────────────────────
+# 아마란스는 상품명이 글자까지 같아야 같은 품목으로 봄. SCM 상품명은 자주 바뀜.
+# 매출 파일과 같이 아마란스 품목관리에서 받은 품목리스트(매출처별 '품목리스트_….xlsx' 또는 합친 파일)를 넣으면
+#  - 등록된 상품명 → 그대로
+#  - 등록된 상품코드인데 이름이 비슷하게 바뀜 → 등록 이름으로 바꿈 (_품목확인.xlsx 이름변경 시트)
+#  - 등록된 상품코드인데 이름이 많이 다름 → 바꾸지 않고 노란 확인필요 (확인필요 시트)
+#  - 아마란스에 없는 품목 → 노란 확인필요 (미등록품목 시트) — 업로드 후 미매핑 화면에서 등록/연결
+# 품목리스트는 깃헙(공개)에 올리지 않고, 변환할 때 같이 끌어다 놓음.
+ITEM_HEAD = ['거래처코드', '거래처명', '상품코드', '상품명', '상품/제품 구분', '부서코드', '부서명',
+             '프로젝트코드', '프로젝트명', '원가', '국내/해외 구분']
+ITEM_TEMPLATE = os.path.join(BASE, '품목 일괄 업로드 양식.xlsx')   # 있으면 사용, 없으면 아래 1~3행으로 만듦
+ITEM_FIELDS = ['TrCd', 'TrNm', 'ItemCd', 'ItemNm', 'ItemGubun', 'DeptCd', 'DeptNm', 'PjtCd', 'PjtNm', 'CostAm', 'DomFrgnGubun']
+ITEM_TYPES = ['타입 : 문자\n길이 : 10자리\n설명 : 거래처코드 입력', '타입 : 문자\n길이 : 60자리\n설명: 거래처명 입력',
+              '타입 : 문자\n길이 : 30자리\n설명: 품목코드, 없으면 비워둠', '타입 : 문자\n길이 : 100자리\n설명 : 상품명 입력',
+              '타입 : 문자\n길이 : 1자리\n설명 : 1=제품, 2=상품', '타입 : 문자\n길이 : 10자리\n설명 : 상품명 입력',
+              '타입 : 문자\n길이 : 30자리\n설명: 부서명 입력', '타입 : 문자\n길이 : 10자리\n설명 : 프로젝트코드 입력',
+              '타입 : 문자\n길이 : 60자리\n설명: 프로젝트명 입력', '타입 : 숫자\n길이 : 17자리\n설명: 원가 금액 입력',
+              '타입 : 문자\n길이 : 1자리\n설명 : 1=국내, 2=해외']
+PROJECT_MIN = 0.6   # 가장 비슷한 등록 품목과 이 정도도 안 닮았으면 프로젝트는 비워 둠
+_items = {'by_tr': None, 'files': [], 'new': []}   # run_batch 한 번 동안 쓰는 품목리스트 · 새 품목
+
+
+def is_itemlist(wb):
+    ws = wb.worksheets[0]
+    for r in ws.iter_rows(max_row=3, values_only=True):
+        cells = [str(c).strip() for c in r if c is not None]
+        if all(h in cells for h in ('거래처코드', '거래처명', '상품명', '프로젝트코드')):
+            return True
+    return False
+
+
+def read_itemlist(wb, by_tr):
+    """품목리스트 엑셀 → by_tr[거래처코드] = {'name', 'names', 'by_code', 'rows'}."""
+    ws = wb.worksheets[0]
+    rows = list(ws.iter_rows(values_only=True))
+    hi = next(i for i, r in enumerate(rows[:3]) if r and '거래처코드' in [str(c).strip() for c in r if c is not None])
+    h = {str(c).strip(): j for j, c in enumerate(rows[hi]) if c is not None}
+    n = 0
+    for r in rows[hi + 1:]:
+        tr = r[h['거래처코드']] if len(r) > h['거래처코드'] else None
+        name = r[h['상품명']] if len(r) > h['상품명'] else None
+        if tr in (None, '') or name in (None, '') or str(tr) == 'TrCd' or str(tr).startswith('타입'):
+            continue
+        rec = [('' if r[h[k]] is None else str(r[h[k]]).strip()) if k in h and len(r) > h[k] else '' for k in ITEM_HEAD]
+        if rec[2] == 'ITEM001' and rec[3] == '샘플상품A':
+            continue                                    # 양식 샘플 줄
+        t = by_tr.setdefault(rec[0], {'name': rec[1], 'names': set(), 'by_code': {}, 'rows': []})
+        t['names'].add(rec[3])
+        if rec[2]:
+            t['by_code'].setdefault(rec[2], rec[3])
+        t['rows'].append(rec)
+        n += 1
+    return n
+
+
+def _norm(t):
+    return re.sub(r'[\s\[\]()/,+·_\-]', '', t)
+
+
+def _closest(name, rows):
+    """같은 매출처 등록 품목 중 이름이 가장 비슷한 것 (브랜드가 같은 것 우선)."""
+    import difflib
+    brands = {b for b in NAME_BRANDS if b in name}
+    pool = [r for r in rows if brands & {b for b in NAME_BRANDS if b in r[3]}] if brands else []
+    pool = pool or rows
+    best, score = None, 0.0
+    n = _norm(name)
+    for r in pool:
+        sc = difflib.SequenceMatcher(None, n, _norm(r[3])).ratio()
+        if sc > score:
+            best, score = r, sc
+    return best, score
+
+
+def pick_customer(ch, bk):
+    """변환 규칙 이름 → 아마란스 매출처(거래처코드). 같은 규칙을 쓰는 매출처가 여럿이면 등록 품목이 가장 많이 맞는 곳."""
+    by_tr = _items['by_tr']
+    names = [n for n, rule, _ in CHANNEL_LIST if rule == ch]
+    cands = [tr for tr, t in by_tr.items() if t['name'] in names]
+    if not cands:
+        return None, names
+    def score(tr):
+        t = by_tr[tr]
+        return sum((r[1][:NAME_MAX] in t['names']) + ((r[4] if len(r) > 4 else r[0]) in t['by_code'])
+                   for s in ('매출', '수수료', '광고') for r in bk.rows[s])
+    scored = sorted(((score(tr), tr) for tr in cands), reverse=True)
+    if len(scored) > 1 and scored[0][0] == 0:
+        return None, [by_tr[tr]['name'] for _, tr in scored]
+    return scored[0][1], names
+
+
+def apply_items(ch, bk):
+    """품목리스트로 상품명 확인."""
+    if not _items['by_tr']:
+        return
+    tr, names = pick_customer(ch, bk)
+    if tr is None:
+        if len(names) > 1:
+            bk.notes.append('품목리스트에서 어느 매출처 계정인지 못 정함 (' + ', '.join(names) + ') — 상품명 확인을 건너뜀')
+        elif names:
+            bk.info.append('품목리스트에 이 매출처(' + names[0] + ') 품목이 없어 상품명 확인을 건너뜀')
+        return
+    t = _items['by_tr'][tr]
+    changed, suspect, new, regs = defaultdict(int), defaultdict(int), {}, {}
+    for s in ('매출', '수수료', '광고'):
+        for r in bk.rows[s]:
+            name = r[1][:NAME_MAX]
+            if not name or name in t['names']:
+                continue
+            key = r[4] if len(r) > 4 else r[0]
+            want = t['by_code'].get(key) if key else None
+            if want:
+                if looks_different(name, want):
+                    suspect[(key, r[1], want)] += 1
+                else:
+                    changed[(key, r[1], want)] += 1
+                    r[1] = want
+                continue
+            if (r[0], name) not in new:
+                near, sc = _closest(name, t['rows'])
+                rec = [tr, t['name'], r[0], name, '', '', '', '', '', '', '1']
+                if near:
+                    rec[4], rec[5], rec[6], rec[10] = near[4], near[5], near[6], near[10] or '1'
+                    if sc >= PROJECT_MIN:
+                        rec[7], rec[8] = near[7], near[8]
+                regs[(r[0], name)] = rec + [near[3] if near else '', round(sc, 2), 0]
+            new[(r[0], name)] = new.get((r[0], name), 0) + 1
+            regs[(r[0], name)][13] += 1
+    _items['new'].extend(regs.values())
+    who = f"{t['name']}({tr})"
+    if changed:
+        bk.info.append(f'상품명 {sum(changed.values())}줄을 아마란스 등록 이름으로 바꿈 (코드 {len({k[0] for k in changed})}개, {who}) — 품목확인 파일 참고')
+    if new:
+        bk.notes.append(f'아마란스에 없는 품목 {len(new)}개 ({sum(new.values())}줄, {who}) — 업로드하면 미매핑으로 떠요. 미매핑 화면에서 등록하거나, 상태줄 [품목등록] 파일로 한꺼번에 품목 업로드')
+    if suspect:
+        bk.notes.append(f'같은 상품코드인데 등록 이름과 많이 다른 줄 {sum(suspect.values())}줄 (코드 {len({k[0] for k in suspect})}개) — '
+                        '다른 상품으로 바뀌었는지 확인해 주세요. 원본 이름 그대로 둠 (품목확인 파일의 확인필요 시트)')
+    if not (changed or suspect or new):
+        bk.info.append(f'상품명 모두 아마란스 품목에 등록돼 있음 ({who})')
+    else:
+        bk.item_check = {'changed': [[k[0], k[1], k[2], n] for k, n in changed.items()],
+                         'suspect': [[k[0], k[1], k[2], n] for k, n in suspect.items()],
+                         'new': [[k[0], k[1], n, regs[k][7], regs[k][8], regs[k][11], regs[k][12]] for k, n in new.items()]}
+
+
+def write_item_register(out):
+    """이번 배치의 새 품목 → 아마란스 품목 일괄 업로드 양식 (1~3행 제목, 4행 비움, 5행부터)."""
+    from openpyxl.styles import PatternFill
+    yellow = PatternFill('solid', fgColor='FFF2CC')
+    if os.path.exists(ITEM_TEMPLATE):
+        shutil.copyfile(ITEM_TEMPLATE, out)
+        wb = openpyxl.load_workbook(out)
+        ws = wb.worksheets[0]
+        if ws.max_row >= CLEAR_FROM:
+            ws.delete_rows(CLEAR_FROM, ws.max_row)
+    else:   # 양식 파일이 없으면 아마란스 '품목 일괄 업로드 양식' 1~3행을 그대로 만듦
+        from openpyxl.styles import Alignment
+        wb = openpyxl.Workbook(); ws = wb.active
+        ws.title = 'Sheet1'
+        ws.append(ITEM_HEAD)
+        ws.append(ITEM_FIELDS)
+        ws.append(ITEM_TYPES)
+        for j in range(1, len(ITEM_HEAD) + 1):
+            ws.cell(3, j).alignment = Alignment(wrap_text=True, vertical='top')
+            ws.column_dimensions[openpyxl.utils.get_column_letter(j)].width = 18
+        ws.column_dimensions['D'].width = 60
+        ws.row_dimensions[3].height = 60
+    for i, rec in enumerate(_items['new'], start=DATA_START):
+        for j, v in enumerate(rec[:11], start=1):
+            c = ws.cell(i, j, v if v != '' else None)
+            if j != 10:
+                c.number_format = '@'
+            if j in (5, 6, 7, 8, 9):
+                c.fill = yellow
+    wb.save(out)
+    return out
+
+
+
 def write(out, bk):
     """아마란스 업로드 양식 그대로: 1~3행 유지, 4행(샘플) 비우고 5행부터 데이터. 합계 행은 넣지 않음(데이터로 읽힐 수 있어서)."""
     shutil.copyfile(TEMPLATE, out)
@@ -1571,7 +1848,7 @@ def write(out, bk):
         ws = wb[title]
         if ws.max_row >= CLEAR_FROM:
             ws.delete_rows(CLEAR_FROM, ws.max_row)
-        for i, (code, name, sup, vat) in enumerate(bk.rows[title], start=DATA_START):
+        for i, (code, name, sup, vat, *_) in enumerate(bk.rows[title], start=DATA_START):
             ws.cell(i, 1, code[:30] or None).number_format = '@'
             ws.cell(i, 2, name[:100])
             ws.cell(i, 3, sup)
@@ -1629,6 +1906,7 @@ def run_one(path, out_dir, extra, preloaded=None, companions=None):
             bk.notes.append('원본 금액과는 맞아요 — 확인해 주세요')
         elif ch in RAW_PENDING:
             bk.notes.append('원본 금액과는 맞아요 — 확인해 주세요')
+        apply_items(ch, bk)
         bk.finalize()
         base = os.path.splitext(os.path.basename(path))[0]
         chl = f'{ch}({bk.label})' if bk.label else ch   # 화면 표시용 (카카오는 판매자번호로 브랜드 표시)
@@ -1638,6 +1916,8 @@ def run_one(path, out_dir, extra, preloaded=None, companions=None):
             out = os.path.join(out_dir, f'{base}_변환({n}).xlsx'); n += 1
         write(out, bk)
         res.update(status='완료', channel=chl, out=out, notes=bk.notes, info=bk.info, used=sorted(bk.used))
+        if bk.item_check:
+            res['side_out'] = write_item_check(os.path.join(out_dir, f'{base}_품목확인.xlsx'), ch, bk.item_check)
         for t in ('매출', '광고', '수수료'):
             rs = bk.rows[t]
             res['sums'][t] = (len(rs), sum(r[2] for r in rs), sum(r[3] for r in rs))
@@ -1652,11 +1932,21 @@ def run_one(path, out_dir, extra, preloaded=None, companions=None):
 def run_batch(paths, out_dir, extra, on_result=None, on_progress=None):
     """여러 파일을 한 번에. 보조 파일(예: 11번가 부가세신고내역)은 같은 기간의 본 파일에 자동으로 붙임."""
     scanned, results = {}, {}
+    _items['by_tr'], _items['files'], _items['new'] = {}, [], []
     for i, p in enumerate(paths, 1):
         if on_progress:
             on_progress(i, len(paths), p, '읽는 중')
         try:
-            scanned[p] = scan(p)
+            wb0 = load_book(p)
+            if is_itemlist(wb0):                    # 같이 올린 아마란스 품목리스트
+                n = read_itemlist(wb0, _items['by_tr'])
+                _items['files'].append(p)
+                r = new_result(p)
+                r.update(status='보조', channel='품목리스트', message=f'아마란스 품목리스트 {n}줄 — 상품명 확인에 사용')
+                results[p] = r
+                continue
+            words = fingerprint(wb0)
+            scanned[p] = (wb0, words, period_of(words))
         except Exception as e:
             r = new_result(p)
             r.update(status='오류', message=f'파일을 열 수 없습니다: {e}', trace=traceback.format_exc())
@@ -1698,9 +1988,11 @@ def run_batch(paths, out_dir, extra, on_result=None, on_progress=None):
         results[p] = r
         if on_result:
             on_result(p, r)
-    for p in paths:   # 열지 못한 파일
+    for p in paths:   # 열지 못한 파일 · 품목리스트
         if on_result and p in results and p not in scanned:
             on_result(p, results[p])
+    if _items['new']:
+        write_item_register(os.path.join(out_dir, '품목등록.xlsx'))
     return results
 
 

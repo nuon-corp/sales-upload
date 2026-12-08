@@ -226,7 +226,7 @@
     <h2>매출처 변환 현황</h2>
     <p class="sub" id="chcount">불러오는 중…</p>
     <div class="meter"><i id="chbar"></i></div>
-    <p class="guide">매출처별로 <b>파일 한 개</b>로 만들어 올려 주세요. 부가세 내역처럼 따로 받은 자료는 같은 파일에 시트로 넣으면 돼요.</p>
+    <p class="guide">매출처별로 <b>파일 한 개</b>로 만들어 올려 주세요. 부가세 내역처럼 따로 받은 자료는 같은 파일에 시트로 넣으면 돼요. 아마란스 <b>품목리스트</b>를 같이 넣으면 상품명이 등록 품목과 맞는지 미리 확인해 드려요.</p>
     <div class="side-scroll">
       <ul id="chlist"></ul>
       <p class="foot">'아직 안 됨' 매출처 파일은 '건너뜀'으로 표시돼요. 원본 파일을 전산 담당자에게 보내 주세요.<br>노란 표시가 있는 곳은 아직 검증 전이라 결과를 꼭 대조해 주세요.</p>
@@ -400,6 +400,7 @@ def _run(names):
     for p in paths:
         r = dict(res[p])
         r['out'] = os.path.basename(r['out']) if r.get('out') else ''
+        r['side_out'] = os.path.basename(r['side_out']) if r.get('side_out') else ''
         r['sums'] = {k: list(v) for k, v in r.get('sums', {}).items()}
         r['tax'] = {k: list(v) for k, v in r.get('tax', {}).items()}
         r['taxname'] = {k: getattr(cs, 'TAX_NAME', {}).get(k, k) for k in r['tax']}
@@ -435,6 +436,7 @@ async function boot() {
     // 규칙 파일과 양식은 매번 새로 받아서 GitHub에서 고친 내용이 바로 반영되게 함
     py.FS.writeFile('/app/convert_sales.py', await fetchBytes(RULES_FILE));
     py.FS.writeFile('/app/' + TEMPLATE_NAME, await fetchBytes(encodeURI(TEMPLATE_NAME)));
+    try { py.FS.writeFile('/app/품목 일괄 업로드 양식.xlsx', await fetchBytes(encodeURI('품목 일괄 업로드 양식.xlsx'))); } catch (e) { /* 선택 파일 */ }
     try { py.FS.writeFile('/app/채널설정.xlsx', await fetchBytes(encodeURI('채널설정.xlsx'))); } catch (e) { /* 선택 파일 */ }
     const ver = py.globals.get('_setup')();
     showChannels();
@@ -498,6 +500,13 @@ function refresh() {
         a.className = 'dl'; a.href = '#'; a.textContent = '받기';
         a.onclick = e => { e.preventDefault(); e.stopPropagation(); download('/app/결과/' + r.out, r.out); };
         tr.children[7].appendChild(a);
+      }
+      if (r && r.side_out) {   // 품목리스트 확인 결과 (이름 바꾼 것 · 확인필요 · 미등록 품목)
+        const b = document.createElement('a');
+        b.className = 'dl'; b.href = '#'; b.textContent = '품목확인'; b.style.marginLeft = '6px';
+        b.title = '아마란스 등록 이름으로 바꾼 목록 · 이름이 많이 다른 줄 · 아마란스에 없는 품목';
+        b.onclick = e => { e.preventDefault(); e.stopPropagation(); download('/app/결과/' + r.side_out, r.side_out); };
+        tr.children[7].appendChild(b);
       }
       tr.onclick = () => { selected = i; refresh(); showDetail(); };
       tb.appendChild(tr);
@@ -566,6 +575,13 @@ async function run() {
     const ok = out.filter(r => r.status === '완료').length;
     const bad = out.filter(r => r.status === '건너뜀' || r.status === '오류').length;
     setStatus(`변환 끝: ${ok}개 완료` + (bad ? `, ${bad}개 건너뜀/오류` : '') + ' — 업로드 전에 합계를 채널 정산서와 대조하세요');
+    if (py.FS.analyzePath('/app/결과/품목등록.xlsx').exists) {
+      const a = document.createElement('a');
+      a.className = 'dl'; a.href = '#'; a.textContent = '품목등록'; a.style.marginLeft = '8px';
+      a.title = '아마란스에 없는 품목 — 품목 일괄 업로드 양식. 노란 칸(구분·부서·프로젝트) 확인 후 품목관리 > 품목 엑셀 업로드, 그다음 매출 업로드';
+      a.onclick = e => { e.preventDefault(); download('/app/결과/품목등록.xlsx', '품목등록.xlsx'); };
+      $('status').appendChild(a);
+    }
   } catch (e) {
     console.error(e);
     setStatus(`<span style="color:var(--err-ink)">변환 중 오류: ${e.message}</span>`);
