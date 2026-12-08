@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-08 13:22'
+RULES_VERSION = '2026-12-08 13:53'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -212,6 +212,21 @@ class Book:
         for d in self.tax.values():
             if d[2]:
                 s, v = split_vat(d[2]); d[0] += s; d[1] += v; d[2] = 0
+        self.match_sales_to_tax()
+
+    def match_sales_to_tax(self):
+        """매출 시트와 부가세 시트의 합계(공급가+부가세)가 같은데 부가세만 몇 원 다르면
+        매출 시트 첫 줄에서 공급가 ∓, 부가세 ± 로 맞춤 (경영지원팀이 수기로 하던 방식, 12/08)."""
+        rows = self.rows['매출']
+        if not rows:
+            return
+        lines = self.tax_rows or [[c, *v[:2]] for c, v in self.tax.items()]
+        t_sup, t_vat = sum(x[1] for x in lines), sum(x[2] for x in lines)
+        s_sup, s_vat = sum(x[2] for x in rows), sum(x[3] for x in rows)
+        diff = t_vat - s_vat
+        if diff and s_sup + s_vat == t_sup + t_vat and abs(diff) <= len(rows):
+            rows[0][3] += diff; rows[0][2] -= diff
+            self.info.append(f'매출 시트 부가세를 부가세 시트와 맞춤 (첫 줄에서 {diff:+}원 보정)')
 
 
 # ── 채널별 변환 ────────────────────────────────────────────────────────
@@ -823,15 +838,16 @@ def parse_pointmall(wb, bk):
             bk.notes.append(f"입점사 부담 쿠폰이 있는 행 (매출에서 안 뺌 — 확인 필요): {str(name)[:20]}")
         plat_disc += pdisc
         ship += g(r, '배송비총액')
-    # 수수료 부가세는 합계 기준(합계 ÷ 11, 원 미만 버림)으로 — 경영지원팀 12/08: 공급가 625,878 / 부가세 62,587
-    fee_rows = bk.rows['수수료']
-    fee_t = sum(x[2] + x[3] for x in fee_rows)
-    diff = fee_t // 11 - sum(x[3] for x in fee_rows)
-    if diff:
-        step = 1 if diff > 0 else -1
-        for x in sorted(fee_rows, key=lambda x: -abs(x[2]))[:abs(diff)]:
-            x[3] += step; x[2] -= step
-        bk.info.append(f'수수료 부가세를 합계 기준으로 맞춤 ({diff:+}원을 큰 행부터 1원씩 보정)')
+    # 경영지원팀 12/08: 공급가·부가세를 줄별 반올림이 아니라 합계 기준으로
+    #  수수료 = 합계 ÷ 11(원 미만 버림)이 부가세 → 625,878 / 62,587
+    #  매출 = 부가세 시트와 같게 — 모든 매출처 공통(Book.match_sales_to_tax)
+    def fit(sheet_name, target_vat, what):
+        rows_ = bk.rows[sheet_name]
+        diff = target_vat - sum(x[3] for x in rows_)
+        if diff and rows_:
+            rows_[0][3] += diff; rows_[0][2] -= diff     # 경영지원팀 방식: 첫 줄에서 공급가 ∓, 부가세 ±
+            bk.info.append(f'{what} 부가세를 합계 기준으로 맞춤 (첫 줄에서 부가세 {diff:+}원 보정)')
+    fit('수수료', sum(x[2] + x[3] for x in bk.rows['수수료']) // 11, '수수료')
     if ship:
         bk.notes.append(f'배송비총액 {ship:,}원은 매출에 넣지 않음 (판매가총액만) — 확인 필요')
     if plat_disc:
