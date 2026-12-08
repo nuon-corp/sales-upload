@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-08 15:21'
+RULES_VERSION = '2026-12-08 16:23'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -296,25 +296,39 @@ def parse_ns(wb, bk):
 
 
 def parse_nudge(wb, bk):
-    """넛지헬스케어 캐시딜: 매출 = 상품합계(A), 수수료 = 판매수수료(VAT 포함 가정)."""
+    """넛지헬스케어 캐시딜 '파트너사별 정산 현황' (경영지원팀 12/08 재요청, 11월 원본 기준)
+    모든 행(최초 주문 상품행·반품 상품행·초도/반품 배송비행)을 씀 — 맨 끝 칸이 행 구분
+    매출 = 상품 합계(A, 상품행 + 배송비행) − 배송비 금액조정 파트너사부담(E)
+    수수료 = 판매수수료(C) → 11월 세금계산서 판매대행수수료 690,355원과 일치
+    매출 − 수수료 = 정산금액(F)"""
     ws = first_sheet(wb)
     rows = list(ws.iter_rows(values_only=True))
     h = header_index(rows[0])
-    bigo = len(rows[0]) - 1
-    ship = 0
+    kind_col = len(rows[0]) - 1            # 행 구분 (제목 없는 맨 끝 칸)
+    g = lambda r, k: num(r[h[k]]) if k in h and r[h[k]] not in (None, '-', '') else 0
+    sale_t = fee_t = settle = d_t = 0
     for r in rows[1:]:
-        if r[bigo] != '최초 주문 상품행':
-            if r[bigo] and '배송비' in str(r[bigo]):
-                ship += num(r[h['상품 합계(A)']]) + num(r[h['정산금액(F=A-C-D-E)']])
+        if not r or not r[h['주문번호']]:
             continue
-        code, name = r[h['상품 번호']], r[h['상품명']]
+        kind = str(r[kind_col] or '')
+        is_ship = '배송비' in kind
+        code = None if is_ship else r[h['상품 번호']]
+        name = '배송비' if is_ship else r[h['상품명']]
+        sale = g(r, '상품 합계(A)') - g(r, '배송비 금액조정 파트너사부담(E)')
+        fee = g(r, '판매수수료(C=A*B 또는 C=A-X)')
+        if not sale and not fee:
+            continue
         taxable = r[h['과세유형']] != '면세'
-        sup, vat = split_vat(num(r[h['상품 합계(A)']]), taxable)
+        sup, vat = split_vat(sale, taxable)
         bk.add('매출', code, name, sup, vat)
         bk.add_tax_row(NUDGE_PAY_TO_TAX.get(r[h['결제수단']], DEFAULT_TAX), sup, vat)
-        bk.add_gross('수수료', code, name, num(r[h['판매수수료(C=A*B 또는 C=A-X)']]))
-    if ship:
-        bk.notes.append(f'배송비 확인: 배송비 행에 금액 {ship:,}원 — 이번 변환에는 미반영')
+        bk.add_gross('수수료', code, name, fee)
+        sale_t += sale; fee_t += fee; d_t += g(r, '상품쿠폰할인 파트너사부담(D)')
+        settle += g(r, '정산금액(F=A-C-D-E)')
+    if d_t:
+        bk.notes.append(f'상품쿠폰할인 파트너사부담(D) {d_t:,}원이 있음 — 매출에서 빼야 하는지 확인')
+    if sale_t - fee_t - d_t != settle:
+        bk.notes.append(f'매출 − 수수료({sale_t - fee_t:,})가 정산금액 합계({settle:,})와 다름 — 확인 필요')
 
 
 def parse_ohouse(wb, bk):
