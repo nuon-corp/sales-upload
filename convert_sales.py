@@ -6,7 +6,7 @@
   → '결과' 폴더에 채널별 업로드 파일이 생깁니다.
 
 채널은 파일 '내용'을 보고 자동 인식합니다(파일명 무관).
-지원 채널: SK스토아, NS홈쇼핑, 넛지헬스케어(캐시딜), 오늘의집, 공영홈쇼핑, 우리홈쇼핑(롯데홈쇼핑), CJ온스타일,
+지원 채널: SK스토아, NS홈쇼핑(위수탁·특약), 넛지헬스케어(캐시딜), 오늘의집, 공영홈쇼핑, 우리홈쇼핑(롯데홈쇼핑), CJ온스타일,
           롯데ON, 11번가(정산확정건 + 부가세신고내역상세 2개 파일)
 
 규칙은 2026년 2월·9월 데이터와 경영지원팀 업로드 파일을 대조해 정했습니다.
@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-08 16:23'
+RULES_VERSION = '2026-12-09 16:53'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -257,7 +257,67 @@ def parse_sk(wb, bk):
             bk.notes.append(f'배송비 확인: 정산종합내역서에 고객부담배송비 {ship:,}원 — 이번 변환에는 미반영')
 
 
+def parse_ns_wt(wb, bk):
+    """NS홈쇼핑 위수탁 (경영지원팀 12/09, 11월 원본)
+    '매출액,수수료' 시트: 매출 = 소비자판매액(L), 수수료 = 최종 수수료매출/NS부담 비용(V)
+    '배송비(매출액에 포함)' 시트: 배송비 합계(매출·반품 줄 모두) → 매출에 '배송비'로 넣음
+    'vat내역' 시트(사이트 화면 값 — 경영지원팀이 붙임): 신용카드 17 / 현금영수증 31 / 기타 14, 공급가·세액 그대로"""
+    ws = sheet(wb, '매출액', '최종 수수료매출') or next(w for w in wb if has(sheet_words(w), '최종 수수료매출'))
+    rows = list(ws.iter_rows(values_only=True))
+    hi = next(i for i, r in enumerate(rows) if r and '상품코드' in [str(v).strip() for v in r if v is not None])
+    h = {str(v).split('\n')[0].replace('\n', '').strip(): i for i, v in enumerate(rows[hi]) if v is not None}
+    hn = {str(v).replace('\n', '').replace(' ', ''): i for i, v in enumerate(rows[hi]) if v is not None}
+    c_sale, c_fee = hn['소비자판매액'], hn['최종수수료매출/NS부담비용']
+    sale_t = 0
+    for r in rows[hi + 1:]:
+        if not r or not r[h['상품코드']]:
+            continue
+        sale, fee = num(r[c_sale]), num(r[c_fee])
+        taxable = r[h['과세구분']] != '면세'
+        sup, vat = split_vat(sale, taxable)
+        bk.add('매출', r[h['상품코드']], r[h['상품명']], sup, vat)
+        bk.add_gross('수수료', r[h['상품코드']], r[h['상품명']], fee)
+        sale_t += sale
+    sh = next((w for w in wb if has(sheet_words(w), '배송비 합계')), None)
+    ship = 0
+    if sh:
+        srows = list(sh.iter_rows(values_only=True))
+        si = next(i for i, r in enumerate(srows) if r and '배송비 합계' in r)
+        shh = header_index(srows[si])
+        for r in srows[si + 1:]:
+            if not r or str(r[shh['구분']] or '').strip() not in ('매출', '반품'):
+                continue
+            amt = num(r[shh['배송비 합계']])
+            if amt:
+                bk.add_gross('매출', None, '배송비', amt)
+                ship += amt
+        bk.info.append(f'배송비 {ship:,}원 매출에 포함 (배송비 시트)')
+    vws = next((w for w in wb if has(sheet_words(w), '결제수단') and has(sheet_words(w), '세액')), None)
+    if vws is None:
+        bk.notes.append("부가세(카드·현금·기타) 시트가 없음 — 사이트 화면의 신용카드/현금영수증/기타 금액을 시트로 붙여 주세요. 이번엔 전부 14로 넣음")
+        bk.add_tax_gross('14', sale_t + ship)
+        return
+    vrows = list(vws.iter_rows(values_only=True))
+    vi = next(i for i, r in enumerate(vrows) if r and '결제수단' in r)
+    vh = header_index(vrows[vi])
+    vtot = 0
+    for r in vrows[vi + 1:]:
+        if not r or r[vh['결제수단']] in (None, '') or '합계' in str(r[vh['결제수단']]):
+            continue
+        pay = str(r[vh['결제수단']]).strip()
+        code = '17' if '카드' in pay else '31' if '현금' in pay else '14'
+        if '공급가액' in vh and '세액' in vh:
+            bk.add_tax(code, num(r[vh['공급가액']]), num(r[vh['세액']]))
+        else:
+            bk.add_tax_gross(code, num(r[vh['매출액']]))
+        vtot += num(r[vh['매출액']]) if '매출액' in vh else num(r[vh['공급가액']]) + num(r[vh['세액']])
+    if vtot != sale_t + ship:
+        bk.notes.append(f'부가세 시트 합계({vtot:,})가 매출+배송비({sale_t + ship:,})와 다름 — 사이트 금액을 옮겨 적을 때 틀렸는지 확인')
+
+
 def parse_ns(wb, bk):
+    if any(has(sheet_words(w), '최종 수수료매출') for w in wb):
+        return parse_ns_wt(wb, bk)
     """NS홈쇼핑(특약매입): 매출 = 매출금액-반품금액, 부가세 = 단가부가세×수량, 광고 = 쇼핑북광고비."""
     ws = sheet(wb, '품목별', '상품코드', '매출금액')
     rows = list(ws.iter_rows(values_only=True))
@@ -1610,6 +1670,7 @@ CHANNEL_LIST = [
     ('삼성웰스토리(주)', '삼성웰스토리', ''),
     ('(주)카카오_프로클(카카오톡스토어)', '카카오', ''),
     ('주식회사 화해글로벌', None, ''),
+    ('NS홈쇼핑', 'NS홈쇼핑', '아마란스 매출처명 확인 필요'),
 ]
 
 # 원본(raw) 파일로 아직 검증 안 한 매출처 — 화면 왼쪽 목록에 '원본 확인 중' 표시.
@@ -1617,15 +1678,15 @@ CHANNEL_LIST = [
 RAW_PENDING = {'CJ온스타일'}   # 공영·우리홈쇼핑 9월 원본(11/12), 오늘의집 11월 원본(12/03) 확인 완료
 
 # 원본으로 규칙은 만들었지만 경영지원팀 업로드 기준과 아직 대조 못 한 매출처 — '경영지원팀 확인 중' 표시.
-RULE_PENDING = {'카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
+RULE_PENDING = {'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
 
 # 변환 규칙은 있지만 화면 목록에서 숨길 것
-CHANNEL_HIDE = {'NS홈쇼핑'}
+CHANNEL_HIDE = set()
 
 CHANNELS = [
     # (이름, 판별 함수, 변환 함수)
     ('SK스토아', lambda w: has(w, '위수탁수수료(공급가)'), parse_sk),
-    ('NS홈쇼핑', lambda w: has(w, '#쇼핑북광고비') or (has(w, '제휴사') and has(w, '특약매입')), parse_ns),
+    ('NS홈쇼핑', lambda w: (has(w, '최종 수수료매출') and has(w, 'NS부담 할인')) or has(w, '#쇼핑북광고비') or (has(w, '제휴사') and has(w, '특약매입')), parse_ns),
     ('넛지헬스케어캐시딜', lambda w: has(w, '판매수수료(C=A*B'), parse_nudge),
     ('오늘의집', lambda w: has(w, '주문옵션번호') and has(w, '부가세신고'), parse_ohouse),
     ('공영홈쇼핑', lambda w: has(w, '매출차감적립금'), parse_gongyoung),
