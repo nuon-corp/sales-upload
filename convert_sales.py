@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-10 14:23'
+RULES_VERSION = '2026-12-10 14:55'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -260,7 +260,7 @@ def parse_sk(wb, bk):
 def parse_ns_wt(wb, bk):
     """NS홈쇼핑 위수탁 (경영지원팀 12/09, 11월 원본)
     '매출액,수수료' 시트: 매출 = 소비자판매액(L), 수수료 = 최종 수수료매출/NS부담 비용(V)
-    '배송비(매출액에 포함)' 시트: 배송비 합계(매출·반품 줄 모두) → 매출에 그 줄의 상품코드·상품명으로 넣음
+    '배송비(매출액에 포함)' 시트: 배송비 합계(매출·반품 줄 모두) → 매출에 '배송비'로 넣음
     'vat내역' 시트(사이트 화면 값 — 경영지원팀이 붙임): 신용카드 17 / 현금영수증 31 / 기타 14, 공급가·세액 그대로"""
     ws = sheet(wb, '매출액', '최종 수수료매출') or next(w for w in wb if has(sheet_words(w), '최종 수수료매출'))
     rows = list(ws.iter_rows(values_only=True))
@@ -288,9 +288,8 @@ def parse_ns_wt(wb, bk):
             if not r or str(r[shh['구분']] or '').strip() not in ('매출', '반품'):
                 continue
             amt = num(r[shh['배송비 합계']])
-            if amt:   # 경영지원팀 12/10: 상품명·상품코드는 배송비 시트의 것을 그대로
-                bk.add_gross('매출', r[shh['상품코드']] if '상품코드' in shh else None,
-                             (r[shh['상품명']] if '상품명' in shh else None) or '배송비', amt)
+            if amt:   # 상품명은 '배송비' (12/10 상품명으로 바꿨다가 경영지원팀 요청으로 되돌림)
+                bk.add_gross('매출', None, '배송비', amt)
                 ship += amt
         bk.info.append(f'배송비 {ship:,}원 매출에 포함 (배송비 시트)')
     vws = next((w for w in wb if has(sheet_words(w), '결제수단') and has(sheet_words(w), '세액')), None)
