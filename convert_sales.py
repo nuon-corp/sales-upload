@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-10 16:05'
+RULES_VERSION = '2026-12-10 16:48'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -255,6 +255,56 @@ def parse_sk(wb, bk):
         ship = sum(num(r[c]) for r in rows[hi + 1:hi + 3] if r and isdigit(r[0]))
         if ship:
             bk.notes.append(f'배송비 확인: 정산종합내역서에 고객부담배송비 {ship:,}원 — 이번 변환에는 미반영')
+
+
+def parse_gs(wb, bk):
+    """GS리테일홈쇼핑 위수탁 (경영지원팀 12/10, 11월 원본)
+    '매출' 시트(상품별): 매출 = 판매금액, 수수료 = 판매금액 − 지급예정액
+      (= '수수료' 시트 주문별 고객결제액(V) − 협력사지급금액(W) 합계와 같음 — 상품별로 묶어서 넣음)
+    '배송비' 시트: 금액 → 매출에 '배송비'로 넣음 (추가·반품·교환 배송비, 경영지원팀 확인 12/10)
+    부가세: 홈쇼핑 위수탁이라 전부 14(건별)"""
+    ws = next(w for w in wb if has(sheet_words(w), '지급예정액') and has(sheet_words(w), '판매금액'))
+    rows = list(ws.iter_rows(values_only=True))
+    hi = find_header(rows, '판매금액', '지급예정액')
+    h = header_index(rows[hi])
+    sale_t = pay_t = 0
+    for r in rows[hi + 1:]:
+        if not r or r[h['상품상세코드']] in (None, ''):
+            continue
+        sale, pay = num(r[h['판매금액']]), num(r[h['지급예정액']])
+        if not sale and not pay:
+            continue                                   # 재고만 있는 줄
+        code, name = r[h['상품상세코드']], r[h['상품명']]
+        taxable = r[h['과세면세']] != '면세'
+        sup, vat = split_vat(sale, taxable)
+        bk.add('매출', code, name, sup, vat)
+        bk.add_tax_row(HOMESHOP_TAX, sup, vat)
+        bk.add_gross('수수료', code, name, sale - pay)
+        sale_t += sale; pay_t += pay
+    fws = next((w for w in wb if has(sheet_words(w), '협력사지급금액')), None)
+    if fws:   # 주문별 수수료 시트와 합계 대조
+        frows = list(fws.iter_rows(values_only=True))
+        fi = find_header(frows, '고객결제액', '협력사지급금액')
+        fh = header_index(frows[fi])
+        v = sum(num(r[fh['고객결제액']]) for r in frows[fi + 1:] if r)
+        w_ = sum(num(r[fh['협력사지급금액']]) for r in frows[fi + 1:] if r)
+        if (v, w_) != (sale_t, pay_t):
+            bk.notes.append(f'수수료 시트(고객결제액 {v:,} / 협력사지급금액 {w_:,})와 매출 시트(판매금액 {sale_t:,} / 지급예정액 {pay_t:,})가 다름 — 확인 필요')
+    sws = next((w for w in wb if has(sheet_words(w), '배송비주문번호')), None)
+    if sws:
+        srows = list(sws.iter_rows(values_only=True))
+        si = find_header(srows, '배송비주문번호', '금액')
+        sh = header_index(srows[si])
+        ship = 0
+        for r in srows[si + 1:]:
+            amt = num(r[sh['금액']]) if r else 0
+            if amt:
+                sup, vat = split_vat(amt)
+                bk.add('매출', None, '배송비', sup, vat)
+                bk.add_tax_row(HOMESHOP_TAX, sup, vat)
+                ship += amt
+        if ship:
+            bk.info.append(f'배송비 {ship:,}원 매출에 포함 (배송비 시트)')
 
 
 def parse_ns_wt(wb, bk):
@@ -1635,7 +1685,7 @@ CHANNEL_LIST = [
     ('네이버페이(자사몰)', None, ''),
     ('지마켓-지마켓(프로클)', 'G마켓', ''),
     ('지마켓-옥션(프로클)', '옥션', ''),
-    ('(주)지에스리테일홈쇼핑', None, ''),
+    ('(주)지에스리테일홈쇼핑', 'GS홈쇼핑', ''),
     ('(주)더블유쇼핑', None, ''),
     ('주식회사 핌아시아', None, ''),
     ('네이버파이낸셜(주)_살림백서', 'API', ''),
@@ -1686,6 +1736,7 @@ CHANNEL_HIDE = set()
 CHANNELS = [
     # (이름, 판별 함수, 변환 함수)
     ('SK스토아', lambda w: has(w, '위수탁수수료(공급가)'), parse_sk),
+    ('GS홈쇼핑', lambda w: has(w, '지급예정액') and has(w, '시스템재고'), parse_gs),
     ('NS홈쇼핑', lambda w: (has(w, '최종 수수료매출') and has(w, 'NS부담 할인')) or has(w, '#쇼핑북광고비') or (has(w, '제휴사') and has(w, '특약매입')), parse_ns),
     ('넛지헬스케어캐시딜', lambda w: has(w, '판매수수료(C=A*B'), parse_nudge),
     ('오늘의집', lambda w: has(w, '주문옵션번호') and has(w, '부가세신고'), parse_ohouse),
