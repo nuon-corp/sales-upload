@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-10 14:55'
+RULES_VERSION = '2026-12-10 16:05'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -1796,6 +1796,9 @@ ITEM_TYPES = ['타입 : 문자\n길이 : 10자리\n설명 : 거래처코드 입�
               '타입 : 문자\n길이 : 30자리\n설명: 부서명 입력', '타입 : 문자\n길이 : 10자리\n설명 : 프로젝트코드 입력',
               '타입 : 문자\n길이 : 60자리\n설명: 프로젝트명 입력', '타입 : 숫자\n길이 : 17자리\n설명: 원가 금액 입력',
               '타입 : 문자\n길이 : 1자리\n설명 : 1=국내, 2=해외']
+# 1·2번(등록 코드면 등록 이름으로 바꾸기 / 이름이 아예 다르면 확인필요)은 경영지원팀 12/10 회의로 보류 → False.
+# 지금은 3번만: 등록 상품명에 없는 줄 → 확인필요 + [품목등록] 양식. 다시 켜려면 True.
+ITEM_RENAME = False
 PROJECT_MIN = 0.6   # 가장 비슷한 등록 품목과 이 정도도 안 닮았으면 프로젝트는 비워 둠
 _items = {'by_tr': None, 'files': [], 'new': []}   # run_batch 한 번 동안 쓰는 품목리스트 · 새 품목
 
@@ -1888,7 +1891,7 @@ def apply_items(ch, bk):
             if not name or name in t['names']:
                 continue
             key = r[4] if len(r) > 4 else r[0]
-            want = t['by_code'].get(key) if key else None
+            want = t['by_code'].get(key) if key and ITEM_RENAME else None
             if want:
                 if looks_different(name, want):
                     suspect[(key, r[1], want)] += 1
