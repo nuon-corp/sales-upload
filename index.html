@@ -258,7 +258,10 @@
     <div class="files" aria-label="올릴 파일">
       <div class="must"><b>① 매출처 정산 파일 <em>필수</em></b>매출처별로 한 파일씩. 부가세 내역처럼 따로 받은 자료는 같은 파일에 시트로 넣기</div>
       <div class="opt"><b>② 국세청 매입 세금계산서 <em>선택</em></b>아마란스에서 받은 한 달 치 그대로 → 수수료 부가세를 세금계산서와 맞춰 줌</div>
-      <div class="opt"><b>③ 아마란스 품목리스트 <em>선택</em></b>품목관리에서 받은 파일 → 상품명이 등록 품목과 맞는지 확인, 없는 품목은 등록 양식으로</div>
+      <div class="opt"><b>③ 아마란스 품목리스트 <em>선택</em></b>
+        · 채널 회계연동 › 품목관리 › 매출채널 선택 › [엑셀 다운로드]한 파일 그대로<br>
+        · <strong>이번에 변환하는 매출처 것만, 여러 개 같이 넣어도 OK (파일 이름 상관없음)</strong><br>
+        · 등록 안 된 상품명은 '확인필요'로 알려 주고, 상태줄 [품목등록]에서 품목 업로드 양식으로 받기</div>
     </div>
     <input type="file" id="picker" multiple accept=".xlsx,.xlsm,.xls,.csv" hidden>
     <div class="bar">
