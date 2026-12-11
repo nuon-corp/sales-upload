@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-11 14:00'
+RULES_VERSION = '2026-12-11 17:00'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -1811,14 +1811,21 @@ def looks_different(a, b):
 
 
 def write_item_check(out, ch, check):
-    """원본파일명_품목확인.xlsx — 확인필요(이름이 많이 다름) / 이름변경 / 미등록품목."""
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = '이름변경'
-    ws.append(['상품코드', '원래 상품명(SCM)', '바꾼 상품명(아마란스 등록 이름)', '줄 수'])
-    for r in check['changed']:
-        ws.append(r)
-    sheets = [(ws, (16, 60, 60, 8))]
+    """원본파일명_품목확인.xlsx — 확인필요(이름이 많이 다름) / 이름변경 / 미등록품목(= 품목 일괄 업로드 양식 그대로) / 미등록_참고."""
+    sheets = []
+    if check['new']:   # 양식 파일 그대로 만들고 시트 이름만 바꿈 → 이 시트를 그대로 품목 업로드에 쓸 수 있음
+        write_item_register(out, check['register'])
+        wb = openpyxl.load_workbook(out)
+        wb.worksheets[0].title = '미등록품목'
+    else:
+        wb = openpyxl.Workbook()
+        wb.remove(wb.active)
+    if check['changed']:
+        ws = wb.create_sheet('이름변경')
+        ws.append(['상품코드', '원래 상품명(SCM)', '바꾼 상품명(아마란스 등록 이름)', '줄 수'])
+        for r in check['changed']:
+            ws.append(r)
+        sheets.append((ws, (16, 60, 60, 8)))
     if check['suspect']:
         w = wb.create_sheet('확인필요', 0)
         w.append(['상품코드', '이번 상품명(SCM, 그대로 둠)', '아마란스 등록 이름', '줄 수'])
@@ -1828,16 +1835,15 @@ def write_item_check(out, ch, check):
         w.append(['같은 상품이면: 업로드 후 미매핑 화면에서 등록 품목에 연결 / 다른 상품이면: 미매핑 화면에서 신규 등록'])
         sheets.append((w, (16, 60, 60, 8)))
     if check['new']:
-        w = wb.create_sheet('미등록품목')
+        w = wb.create_sheet('미등록_참고')
         w.append(['상품코드', '상품명 (아마란스에 없음)', '줄 수', '프로젝트코드(추정)', '프로젝트명(추정)',
                   '추정에 쓴 등록 품목', '비슷한 정도(0~1)'])
         for r in check['new']:
             w.append(r)
         w.append([])
-        w.append(['미매핑 화면에서 등록하거나, 상태줄 [품목등록] 파일(품목 일괄 업로드 양식)로 한꺼번에 올리세요. 프로젝트는 비슷한 등록 품목을 보고 넣은 추정값이라 확인 필요 — 비슷한 정도가 0.6 미만이면 비워 둠.'])
+        w.append(['미등록품목 시트는 품목 일괄 업로드 양식 그대로예요 — 노란 칸(구분·부서·프로젝트)만 확인하고 품목관리 > 품목 엑셀 업로드. '
+                  '프로젝트는 비슷한 등록 품목을 보고 넣은 추정값이라 확인 필요 — 비슷한 정도가 0.6 미만이면 비워 둠.'])
         sheets.append((w, (16, 70, 8, 14, 28, 70, 10)))
-    if not check['changed']:
-        wb.remove(ws)
     for w, widths in sheets:
         for c, wd in zip('ABCDEFG', widths):
             w.column_dimensions[c].width = wd
@@ -1990,10 +1996,11 @@ def apply_items(ch, bk):
     else:
         bk.item_check = {'changed': [[k[0], k[1], k[2], n] for k, n in changed.items()],
                          'suspect': [[k[0], k[1], k[2], n] for k, n in suspect.items()],
-                         'new': [[k[0], k[1], n, regs[k][7], regs[k][8], regs[k][11], regs[k][12]] for k, n in new.items()]}
+                         'new': [[k[0], k[1], n, regs[k][7], regs[k][8], regs[k][11], regs[k][12]] for k, n in new.items()],
+                         'register': [regs[k][:11] for k in new]}   # 품목 일괄 업로드 양식 11칸
 
 
-def write_item_register(out):
+def write_item_register(out, recs=None):
     """이번 배치의 새 품목 → 아마란스 품목 일괄 업로드 양식 (1~3행 제목, 4행 비움, 5행부터)."""
     from openpyxl.styles import PatternFill
     yellow = PatternFill('solid', fgColor='FFF2CC')
@@ -2015,7 +2022,7 @@ def write_item_register(out):
             ws.column_dimensions[openpyxl.utils.get_column_letter(j)].width = 18
         ws.column_dimensions['D'].width = 60
         ws.row_dimensions[3].height = 60
-    for i, rec in enumerate(_items['new'], start=DATA_START):
+    for i, rec in enumerate(_items['new'] if recs is None else recs, start=DATA_START):
         for j, v in enumerate(rec[:11], start=1):
             c = ws.cell(i, j, v if v != '' else None)
             if j != 10:
