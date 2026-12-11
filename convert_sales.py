@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-11 17:00'
+RULES_VERSION = '2026-12-11 16:57'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -182,6 +182,7 @@ class Book:
         self.companions = {}   # 함께 올린 보조 파일 (예: 11번가 부가세신고내역) {키: [(파일명, 시트)]}
         self.used = set()      # 실제로 사용한 보조 파일 이름
         self.label = ''        # 채널 안 구분(브랜드 등) — 결과 파일명·화면에 붙음
+        self.customer = ''     # 품목리스트로 찾은 아마란스 매출처(거래처명) — 화면에서 정산 파일+품목리스트를 묶는 기준
         self.item_check = None # 품목리스트 확인 결과 → '원본파일명_품목확인.xlsx'
 
     def add(self, sheet_name, code, name, sup, vat, key=None):
@@ -1957,6 +1958,7 @@ def apply_items(ch, bk):
             bk.info.append('품목리스트에 이 매출처(' + names[0] + ') 품목이 없어 상품명 확인을 건너뜀')
         return
     t = _items['by_tr'][tr]
+    bk.customer = t['name']
     changed, suspect, new, regs = defaultdict(int), defaultdict(int), {}, {}
     for s in ('매출', '수수료', '광고'):
         for r in bk.rows[s]:
@@ -1987,7 +1989,7 @@ def apply_items(ch, bk):
     if changed:
         bk.info.append(f'상품명 {sum(changed.values())}줄을 아마란스 등록 이름으로 바꿈 (코드 {len({k[0] for k in changed})}개, {who}) — 품목확인 파일 참고')
     if new:
-        bk.notes.append(f'아마란스에 없는 품목 {len(new)}개 ({sum(new.values())}줄, {who}) — 업로드하면 미매핑으로 떠요. 미매핑 화면에서 등록하거나, 상태줄 [품목등록] 파일로 한꺼번에 품목 업로드')
+        bk.notes.append(f'아마란스에 없는 품목 {len(new)}개 ({sum(new.values())}줄, {who}) — 업로드하면 미매핑으로 떠요. 미매핑 화면에서 등록하거나, 화면 위쪽 주황색 칸의 [미등록 품목 등록 파일]로 한꺼번에 품목 업로드')
     if suspect:
         bk.notes.append(f'같은 상품코드인데 등록 이름과 많이 다른 줄 {sum(suspect.values())}줄 (코드 {len({k[0] for k in suspect})}개) — '
                         '다른 상품으로 바뀌었는지 확인해 주세요. 원본 이름 그대로 둠 (품목확인 파일의 확인필요 시트)')
@@ -2022,7 +2024,7 @@ def write_item_register(out, recs=None):
             ws.column_dimensions[openpyxl.utils.get_column_letter(j)].width = 18
         ws.column_dimensions['D'].width = 60
         ws.row_dimensions[3].height = 60
-    for i, rec in enumerate(_items['new'] if recs is None else recs, start=DATA_START):
+    for i, rec in enumerate(sorted(_items['new'] if recs is None else recs, key=lambda x: (x[0], x[7], x[2])), start=DATA_START):   # 거래처 → 프로젝트 순
         for j, v in enumerate(rec[:11], start=1):
             c = ws.cell(i, j, v if v != '' else None)
             if j != 10:
@@ -2174,8 +2176,8 @@ def run_one(path, out_dir, extra, preloaded=None, companions=None):
         while os.path.exists(out):   # 같은 이름이 있으면 (2), (3)… 붙임
             out = os.path.join(out_dir, f'{base}_변환({n}).xlsx'); n += 1
         write(out, bk)
-        res.update(status='완료', channel=chl, out=out, notes=bk.notes, info=bk.info, used=sorted(bk.used))
-        if bk.item_check:
+        res.update(status='완료', channel=chl, group=bk.customer or chl, out=out, notes=bk.notes, info=bk.info, used=sorted(bk.used))
+        if bk.item_check and (bk.item_check['changed'] or bk.item_check['suspect']):   # 미등록 품목만 있으면 위쪽 [품목등록]에 모음 (12/11)
             res['side_out'] = write_item_check(os.path.join(out_dir, f'{base}_품목확인.xlsx'), ch, bk.item_check)
         for t in ('매출', '광고', '수수료'):
             rs = bk.rows[t]
@@ -2206,10 +2208,12 @@ def run_batch(paths, out_dir, extra, on_result=None, on_progress=None):
                 results[p] = r
                 continue
             if is_itemlist(wb0):                    # 같이 올린 아마란스 품목리스트
+                before = {k: len(v['rows']) for k, v in _items['by_tr'].items()}
                 n = read_itemlist(wb0, _items['by_tr'])
+                grp = next((v['name'] for k, v in _items['by_tr'].items() if len(v['rows']) != before.get(k, 0)), '')
                 _items['files'].append(p)
                 r = new_result(p)
-                r.update(status='보조', channel='품목리스트', message=f'아마란스 품목리스트 {n}줄 — 상품명 확인에 사용')
+                r.update(status='보조', channel='품목리스트', group=grp, message=f'아마란스 품목리스트 {n}줄 — 상품명 확인에 사용')
                 results[p] = r
                 continue
             words = fingerprint(wb0)

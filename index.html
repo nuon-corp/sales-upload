@@ -153,6 +153,9 @@
   tbody tr:last-child td { border-bottom: 0; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
   td.file { word-break: break-all; min-width: 180px; font-weight: 500; }
+  td.msg { min-width: 260px; }
+  td.grp { font-weight: 700; min-width: 120px; max-width: 150px; font-size: 12px; white-space: normal; word-break: normal; overflow-wrap: break-word; color: var(--accent); vertical-align: top; }
+  tr.row.gstart td { border-top: 2px solid var(--line); }
   tr.row { cursor: pointer; transition: background .12s; }
   tr.row:hover td { background: var(--bg); }
   tr.row.sel td { background: var(--accent-soft); }
@@ -169,6 +172,7 @@
   .msg { color: var(--muted); font-size: 12.5px; max-width: 360px; }
   .empty { color: var(--faint); text-align: center; padding: 40px 0 !important; cursor: default; }
   .empty::before { content: "📂"; display: block; font-size: 26px; margin-bottom: 6px; opacity: .7; }
+  [hidden] { display: none !important; }
   a.dl { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); text-decoration: none; font-size: 12.5px;
          font-weight: 700; white-space: nowrap; background: var(--accent-soft); padding: 4px 10px; border-radius: 8px; }
   a.dl::before { content: "↓"; }
@@ -261,7 +265,7 @@
       <div class="opt"><b>③ 아마란스 품목리스트 <em>선택</em></b>
         · 채널 회계연동 › 품목관리 › 매출채널 선택 › [엑셀 다운로드]한 파일 그대로<br>
         · <strong>이번에 변환하는 매출처 것만, 여러 개 같이 넣어도 OK (파일 이름 상관없음)</strong><br>
-        · 등록 안 된 상품명은 '확인필요'로 알려 주고, 상태줄 [품목등록]에서 품목 업로드 양식으로 받기</div>
+        · 등록 안 된 상품명은 '확인필요'로 알려 주고, 위쪽에 뜨는 주황색 칸에서 품목 업로드 양식으로 받기</div>
     </div>
     <input type="file" id="picker" multiple accept=".xlsx,.xlsm,.xls,.csv" hidden>
     <div class="bar">
@@ -283,6 +287,13 @@
     </p>
   </div>
 
+  <div class="panel" id="regbox" hidden style="border:2px solid var(--accent);background:var(--accent-soft)">
+    <p class="panel-title" style="margin-bottom:6px">⚠ 아마란스에 없는 품목이 있어요 — 매출 업로드 전에 먼저 등록하세요</p>
+    <p class="note" style="margin:0 0 10px;display:block">이번에 변환한 모든 매출처의 미등록 품목이 <b>한 파일</b>(품목 일괄 업로드 양식)에 모여 있어요.
+      노란 칸(구분·부서·프로젝트) 확인 → 아마란스 품목관리 &gt; 품목 엑셀 업로드 → 그다음 매출 업로드.</p>
+    <button id="regdl" type="button" style="background:var(--accent);color:var(--accent-ink);border-color:var(--accent)">↓ 미등록 품목 등록 파일 받기</button>
+  </div>
+
   <div class="panel table-wrap">
     <p class="panel-title">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg>
@@ -290,11 +301,11 @@
     </p>
     <div class="tscroll"><table>
       <thead><tr>
-        <th>원본 파일</th><th>채널</th><th>상태</th>
+        <th>채널</th><th>구분</th><th>원본 파일</th><th>상태</th>
         <th style="text-align:right">매출 (부가세 포함)</th><th style="text-align:right">수수료</th><th style="text-align:right">광고</th>
         <th>안내</th><th></th>
       </tr></thead>
-      <tbody id="rows"><tr><td colspan="8" class="empty">추가한 파일이 없어요</td></tr></tbody>
+      <tbody id="rows"><tr><td colspan="9" class="empty">추가한 파일이 없어요</td></tr></tbody>
     </table></div>
   </div>
 
@@ -496,33 +507,54 @@ function total(res, k) {
 function refresh() {
   const tb = $('rows');
   if (!items.length) {
-    tb.innerHTML = '<tr><td colspan="8" class="empty">추가한 파일이 없어요</td></tr>';
+    tb.innerHTML = '<tr><td colspan="9" class="empty">추가한 파일이 없어요</td></tr>';
   } else {
     tb.innerHTML = '';
+    // 같은 매출처(거래처)의 정산 파일 + 품목리스트를 이어서 보여줌 — 채널 이름은 첫 줄에만, 정산 파일이 위 / 품목리스트가 아래
+    const gOf = i => (items[i].res && items[i].res.group) || ('\u0000' + i);
+    const kindOf = r => !r || !r.channel ? '' : r.channel === '품목리스트' ? '품목리스트' : r.channel === '세금계산서' ? '세금계산서' : '매출데이터';
+    const kindRank = { '매출데이터': 0, '': 0, '세금계산서': 1, '품목리스트': 2 };
+    const order = [], label = {};
     items.forEach((it, i) => {
+      const g = gOf(i);
+      if (!order.includes(g)) order.push(g);
+      const r = it.res;
+      if (r && r.channel && kindOf(r) === '매출데이터') label[g] = r.channel;   // 채널 이름 = 정산 파일의 채널 (예: 알리익스프레스(아우페))
+    });
+    const seq = items.map((it, i) => i).sort((a, b) =>
+      order.indexOf(gOf(a)) - order.indexOf(gOf(b)) || kindRank[kindOf(items[a].res)] - kindRank[kindOf(items[b].res)] || a - b);
+    let prevG = null;
+    seq.forEach(i => {
+      const it = items[i];
       const r = it.res, k = statusKey(r);
+      const g = (r && r.group) || '';
       const tr = document.createElement('tr');
       tr.className = 'row' + (selected === i ? ' sel' : '');
       const msg = r ? (r.message || (r.notes || []).concat(r.info || []).join(' / ')) : '';
       tr.innerHTML = `
-        <td class="file"></td><td style="white-space:nowrap">${r && r.channel ? r.channel : ''}</td>
+        <td class="grp"></td><td style="white-space:nowrap" class="kind"></td><td class="file"></td>
         <td><span class="pill s-${k}">${STATUS[k]}</span></td>
         <td class="num">${total(r, '매출')}</td><td class="num">${total(r, '수수료')}</td><td class="num">${total(r, '광고')}</td>
         <td class="msg"></td><td></td>`;
-      tr.children[0].textContent = it.name;
-      tr.children[6].textContent = msg;
+      tr.children[1].textContent = kindOf(r);
+      tr.children[2].textContent = it.name;
+      tr.children[7].textContent = msg;
+      if (g && g !== prevG) { tr.children[0].textContent = label[g] || g; tr.classList.add('gstart'); }
+      else if (g) tr.classList.add('gcont');
+      if (!g && prevG) tr.classList.add('gstart');
+      prevG = g;
       if (r && r.out) {
         const a = document.createElement('a');
         a.className = 'dl'; a.href = '#'; a.textContent = '받기';
         a.onclick = e => { e.preventDefault(); e.stopPropagation(); download('/app/결과/' + r.out, r.out); };
-        tr.children[7].appendChild(a);
+        tr.children[8].appendChild(a);
       }
       if (r && r.side_out) {   // 품목리스트 확인 결과 (이름 바꾼 것 · 확인필요 · 미등록 품목)
         const b = document.createElement('a');
         b.className = 'dl'; b.href = '#'; b.textContent = '품목확인'; b.style.marginLeft = '6px';
         b.title = '아마란스 등록 이름으로 바꾼 목록 · 이름이 많이 다른 줄 · 아마란스에 없는 품목';
         b.onclick = e => { e.preventDefault(); e.stopPropagation(); download('/app/결과/' + r.side_out, r.side_out); };
-        tr.children[7].appendChild(b);
+        tr.children[8].appendChild(b);
       }
       tr.onclick = () => { selected = i; refresh(); showDetail(); };
       tb.appendChild(tr);
@@ -586,17 +618,15 @@ async function run() {
     for (const f of py.FS.readdir('/app/원본')) if (f !== '.' && f !== '..') py.FS.unlink('/app/원본/' + f);
     for (const it of items) py.FS.writeFile('/app/원본/' + it.name, it.bytes);
     await new Promise(r => setTimeout(r, 30));   // 화면 갱신
+    $('regbox').hidden = true;
     const out = JSON.parse(py.globals.get('_run')(py.toPy(items.map(it => it.name))));
     out.forEach((r, i) => { items[i].res = r; });
     const ok = out.filter(r => r.status === '완료').length;
     const bad = out.filter(r => r.status === '건너뜀' || r.status === '오류').length;
     setStatus(`변환 끝: ${ok}개 완료` + (bad ? `, ${bad}개 건너뜀/오류` : '') + ' — 업로드 전에 합계를 채널 정산서와 대조하세요');
     if (py.FS.analyzePath('/app/결과/품목등록.xlsx').exists) {
-      const a = document.createElement('a');
-      a.className = 'dl'; a.href = '#'; a.textContent = '품목등록'; a.style.marginLeft = '8px';
-      a.title = '아마란스에 없는 품목 — 품목 일괄 업로드 양식. 노란 칸(구분·부서·프로젝트) 확인 후 품목관리 > 품목 엑셀 업로드, 그다음 매출 업로드';
-      a.onclick = e => { e.preventDefault(); download('/app/결과/품목등록.xlsx', '품목등록.xlsx'); };
-      $('status').appendChild(a);
+      $('regbox').hidden = false;
+      $('regdl').onclick = () => download('/app/결과/품목등록.xlsx', '미등록품목_등록.xlsx');
     }
   } catch (e) {
     console.error(e);
@@ -624,7 +654,7 @@ $('zip').onclick = () => {
   const d = new Date(), p = n => String(n).padStart(2, '0');
   download('/app/결과.zip', `매출업로드_결과_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.zip`);
 };
-$('clear').onclick = () => { items = []; selected = null; emptyDetail('행을 클릭하면 공급가 / 부가세 상세가 여기에 나와요.'); refresh(); };
+$('clear').onclick = () => { $('regbox').hidden = true; items = []; selected = null; emptyDetail('행을 클릭하면 공급가 / 부가세 상세가 여기에 나와요.'); refresh(); };
 
 boot();
 </script>
