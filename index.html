@@ -152,9 +152,10 @@
   th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; background: var(--bg); }
   tbody tr:last-child td { border-bottom: 0; }
   td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
-  td.file { word-break: break-all; min-width: 180px; font-weight: 500; }
-  td.msg { min-width: 200px; max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  td.grp { font-weight: 700; min-width: 120px; max-width: 150px; font-size: 12px; white-space: normal; word-break: normal; overflow-wrap: break-word; color: var(--accent); vertical-align: top; }
+  td.file { word-break: break-all; min-width: 140px; font-weight: 500; }
+  #rows td:last-child, table thead th:last-child { position: sticky; right: 0; background: var(--panel); box-shadow: -6px 0 8px -6px rgba(16,24,40,.12); white-space: nowrap; }
+  td.msg { min-width: 120px; max-width: 220px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  td.grp { font-weight: 700; min-width: 100px; max-width: 130px; font-size: 12px; white-space: normal; word-break: normal; overflow-wrap: break-word; color: var(--accent); vertical-align: top; }
   tr.row.gstart td { border-top: 2px solid var(--line); }
   tr.row { cursor: pointer; transition: background .12s; }
   tr.row:hover td { background: var(--bg); }
