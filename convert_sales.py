@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-10 16:48'
+RULES_VERSION = '2026-12-11 14:00'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -1150,32 +1150,45 @@ def _won(v):
 
 
 def parse_ali(wb, bk):
-    """알리익스프레스: 거래명세서 행 단위. 매출 = '판매'(상품 결제액·환불), 수수료 = 'AliExpress 비용'
-    (세금 포함 금액은 ÷1.1, 제휴 수수료는 공급가·부가세 행을 주문별로 묶음), 광고 = 광고 시트 비용 합계."""
-    ws = sheet(wb, 'Aliexpress', '비용 항목명', '수수료 항목명', '총액(KRW)')
-    rows = list(ws.iter_rows(values_only=True))
-    hi = find_header(rows, '비용 항목명', '수수료 항목명', '총액(KRW)')
-    h = header_index(rows[hi])
+    """알리익스프레스: 세금계산서가 여러 장이라 시트가 나뉘어 올 수 있음 (Aliexpress_1 + 제휴수수료 시트, 12/11).
+    비용 항목명·수수료 항목명·총액(KRW) 열이 있는 시트를 모두 읽음.
+      매출 = '판매'(상품 결제액·환불)
+      수수료 = 'AliExpress 비용' 중 상품 결제 수수료 (세금 포함 → ÷1.1)
+      광고 = 제휴 수수료(공급가) + 제휴 수수료 부가세 (주문·상품별로 묶음) + 원본 '광고' 시트 비용 합계(있으면)
+      캠페인 커미션 시트·행은 제외 (경영지원팀 지시)"""
     accounts = set()
-    aff = defaultdict(lambda: [0, 0, ''])   # (주문 ID, 제품 ID) → [제휴 수수료, 제휴 수수료 부가세, 상품명]
-    for r in rows[hi + 1:]:
-        kind, item = r[h['비용 항목명']], str(r[h['수수료 항목명']] or '')
-        if not kind:
+    aff = defaultdict(lambda: [0, 0, ''])   # (주문, 제품 ID) → [제휴 수수료, 제휴 수수료 부가세, 상품명]
+    skipped = defaultdict(int)
+    n_sheets = 0
+    for ws in wb:
+        rows = list(ws.iter_rows(values_only=True))
+        try:
+            hi = find_header(rows, '비용 항목명', '수수료 항목명', '총액(KRW)')
+        except StopIteration:
             continue
-        m = re.search(r'SETTLE_(\d+)_', str(r[h['정산 기간 ID']] or ''))
-        if m:
-            accounts.add(m.group(1))
-        code, name, amt = r[h['제품 ID']], r[h['아이템 이름']], _won(r[h['총액(KRW)']])
-        if kind == '판매':
-            bk.add_gross('매출', code, name, amt)
-        elif item.startswith('제휴 수수료'):
-            k = (r[h['주문 ID']], code)
-            aff[k][1 if '부가세' in item else 0] += -amt
-            aff[k][2] = name
-        else:
-            bk.add_gross('수수료', code, name, -amt)
+        n_sheets += 1
+        h = header_index(rows[hi])
+        for r in rows[hi + 1:]:
+            kind, item = r[h['비용 항목명']], str(r[h['수수료 항목명']] or '')
+            if not kind:
+                continue
+            m = re.search(r'SETTLE_(\d+)_', str(r[h['정산 기간 ID']] or ''))
+            if m:
+                accounts.add(m.group(1))
+            code, name, amt = r[h['제품 ID']], r[h['아이템 이름']], _won(r[h['총액(KRW)']])
+            if kind == '판매':
+                bk.add_gross('매출', code, name, amt)
+            elif item.startswith('제휴 수수료'):
+                order = r[h['주문 ID']] or r[h['비고']]   # 제휴수수료 시트는 주문 ID가 비어 있고 비고에 거래번호
+                k = (order, code)
+                aff[k][1 if '부가세' in item else 0] += -amt
+                aff[k][2] = name
+            elif '커미션' in item:
+                skipped[item] += amt
+            else:
+                bk.add_gross('수수료', code, name, -amt)
     for (_, code), (sup, vat, name) in aff.items():
-        bk.add('수수료', code, name, sup, vat)
+        bk.add('광고', code, name, sup, vat)
     bk.label = '·'.join(ALI_ACCOUNTS.get(a, a) for a in sorted(accounts))
     bk.tax_from_sales(ALI_TAX)
     ad = sheet(wb, '광고', '비용', '클릭 수')
@@ -1185,6 +1198,9 @@ def parse_ali(wb, bk):
         total = sum(_won(r[ah['비용']]) for r in arows if re.match(r'\d{4}-\d{2}-\d{2}', str(r[ah['날짜']] or '')))
         if total:
             bk.add_gross('광고', None, '알리익스프레스 광고비', total)   # 원본 '광고' 시트 비용 합계 (상품명 칸 없음, 경영지원팀 지정 이름 11/13)
+    bk.info.append(f'알리 거래 시트 {n_sheets}개 합산 · 수수료 = 상품 결제 수수료, 광고 = 제휴 수수료(+부가세)')
+    for item, amt in skipped.items():
+        bk.info.append(f'{item} {-amt:,}원은 업로드에서 제외')
     bk.info.append(f'부가세 시트: 결제수단 정보가 없어 {TAX_NAME[ALI_TAX]}({ALI_TAX})로 넣음')
 
 
