@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-14 13:03'
+RULES_VERSION = '2026-12-14 13:55'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -859,6 +859,65 @@ def parse_kakao_checkout(wb, bk):
     if vtot != total:
         bk.notes.append(f'매출({total:,})과 부가세 시트 과세매출({vtot:,})이 다름 — 확인 필요')
     bk.info.append(f"부가세: '{vws.title}' 시트 사용 · 수수료 {fee_t:,}원(부가세 포함으로 봄)")
+
+
+# ── 네이버페이 (자사몰) ────────────────────────────────────────────────
+NAVERPAY_VAT_COLS = {'신용카드 매출전표': '17', '현금영수증(소득공제)': '31', '현금영수증(지출증빙)': '31',
+                     '현금영수증(발행 제외)': '14', '기타': '14'}
+
+
+def parse_naverpay(wb, bk):
+    """네이버페이(자사몰) '매출액&수수료' 시트 + 'vat내역' 시트 (경영지원팀 12/14)
+    매출 = 정산기준금액(부가세 포함)
+    수수료 = 수수료 열의 부호를 뒤집음 (원본은 음수, 업로드는 양수 · 부가세 포함)
+    부가세 = vat내역의 신용카드 17 / 현금영수증 31 / 기타 14"""
+    ws = next(w for w in wb if has(sheet_words(w), '정산기준금액'))
+    rows = list(ws.iter_rows(values_only=True))
+    hi = find_header(rows, '정산기준금액', '수수료', '상품명')
+    h = header_index(rows[hi])
+    total = fee_t = bene_t = pay_t = 0
+    for r in rows[hi + 1:]:
+        if not r or r[h['상품주문번호']] in (None, ''):
+            continue
+        sale, fee = num(r[h['정산기준금액']]), -num(r[h['수수료']])
+        name = r[h['상품명']] or '배송비'
+        bk.add_gross('매출', None, name, sale)
+        bk.add_gross('수수료', None, name, fee)
+        total += sale; fee_t += fee
+        bene_t += num(r[h['혜택금액']]) if '혜택금액' in h else 0
+        pay_t += num(r[h['정산예정금액']]) if '정산예정금액' in h else 0
+    if bene_t:
+        bk.notes.append(f'혜택금액 {bene_t:,}원이 있음 — 매출·수수료에 반영하지 않음, 처리 규칙 확인 필요')
+    if '정산예정금액' in h and total - fee_t + bene_t != pay_t:
+        bk.notes.append(f'정산예정금액({pay_t:,})이 매출 − 수수료({total - fee_t:,})와 다름 — 확인 필요')
+    bk.info.append(f'수수료 {fee_t:,}원 (원본 음수 → 양수, 부가세 포함)')
+
+    found = bk.companions.get('네이버페이부가세', [])
+    if not found:
+        bk.notes.append('네이버페이 부가세(vat내역)가 없어 부가세 시트를 비움 — vat내역 시트를 같은 파일에 넣어 주세요')
+        return
+    cands = []
+    for fname, vws in found:
+        vrows = list(vws.iter_rows(values_only=True))
+        vi = find_header(vrows, '과세매출금액', '신용카드 매출전표')
+        vh = header_index(vrows[vi])
+        vdata = [r for r in vrows[vi + 1:] if r and str(r[vh['부가세 신고기간']] or '').startswith('20')]
+        col = lambda k, vdata=vdata, vh=vh: sum(num(r[vh[k]]) for r in vdata) if k in vh else 0
+        cands.append((fname, col))
+    fname, col = next((c for c in cands if c[1]('과세매출금액') == total), cands[0])
+    for k, tcode in NAVERPAY_VAT_COLS.items():
+        if col(k):
+            bk.add_tax_gross(tcode, col(k))
+    if col('과세매출금액') != total:
+        bk.notes.append(f"매출({total:,})과 부가세 과세매출({col('과세매출금액'):,})이 다름 — 확인 필요")
+    if sum(col(k) for k in NAVERPAY_VAT_COLS) != col('과세매출금액'):
+        bk.notes.append('부가세 결제수단 합계가 과세매출금액과 다름 — 확인 필요')
+    if col('면세매출금액'):
+        bk.notes.append('네이버페이 부가세에 면세매출이 있음 — 처리 규칙 확인 필요')
+    if col('현금영수증(발행 제외)'):
+        bk.notes.append('현금영수증(발행 제외) 금액을 건별(14)로 넣음 — 확인 필요')
+    bk.used.add(fname)
+    bk.info.append(f'부가세: {fname} 사용')
 
 
 # ── 토스쇼핑 ──────────────────────────────────────────────────────────
@@ -1718,7 +1777,7 @@ CHANNEL_LIST = [
     ('Qoo10(큐텐)', None, ''),
     ('주식회사 레브잇(올웨이즈)', '올웨이즈', ''),
     ('(주)버킷플레이스', '오늘의집', ''),
-    ('네이버페이(자사몰)', None, ''),
+    ('네이버페이(자사몰)', '네이버페이 자사몰', ''),
     ('지마켓-지마켓(프로클)', 'G마켓', ''),
     ('지마켓-옥션(프로클)', '옥션', ''),
     ('(주)지에스리테일홈쇼핑', 'GS홈쇼핑', ''),
@@ -1764,7 +1823,7 @@ CHANNEL_LIST = [
 RAW_PENDING = {'CJ온스타일'}   # 공영·우리홈쇼핑 9월 원본(11/12), 오늘의집 11월 원본(12/03) 확인 완료
 
 # 원본으로 규칙은 만들었지만 경영지원팀 업로드 기준과 아직 대조 못 한 매출처 — '경영지원팀 확인 중' 표시.
-RULE_PENDING = {'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
+RULE_PENDING = {'네이버페이 자사몰', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
 
 # 변환 규칙은 있지만 화면 목록에서 숨길 것
 CHANNEL_HIDE = set()
@@ -1783,6 +1842,7 @@ CHANNELS = [
     ('11번가', lambda w: has(w, '판매금액합계') and has(w, '공제금액합계') and has(w, '할인쿠폰이용료'), parse_11st),
     ('카카오', lambda w: has(w, '판매정산금액') and has(w, '카카오할인금액합계'), parse_kakao),
     ('카카오 톡체크아웃', lambda w: has(w, '정산 예정금액') and has(w, '주 결제수수료') and has(w, '포인트 결제수수료'), parse_kakao_checkout),
+    ('네이버페이 자사몰', lambda w: has(w, '정산기준금액') and has(w, '혜택금액') and has(w, '세금신고기준일'), parse_naverpay),
     ('토스쇼핑', lambda w: has(w, '수수료 기준금액') and has(w, '토스 부담 할인 금액'), parse_toss),
     ('알리익스프레스', lambda w: has(w, '비용 항목명') and has(w, '수수료 항목명') and has(w, '총액(KRW)'), parse_ali),
     ('삼성웰스토리', lambda w: has(w, '최종매입공급금액') and has(w, '최종매입VAT'), parse_welstory),
@@ -1805,6 +1865,7 @@ CHANNELS = [
 COMPANIONS = [
     ('11번가부가세', lambda w: has(w, '부가세신고내역상세') and has(w, '[정산]스토어묶음할인'), '11번가 부가세신고내역', '11번가'),
     ('카카오부가세', lambda w: has(w, '수수료차감금액') and has(w, '과세매출금액') and has(w, '판매자번호'), '카카오 부가세 파일', '카카오'),
+    ('네이버페이부가세', lambda w: has(w, '과세매출금액') and has(w, '신용카드 매출전표'), '네이버페이 부가세 내역', '네이버페이 자사몰'),
     ('토스부가세', lambda w: has(w, '토스쇼핑 매출 에누리') or (has(w, '기타 매출 과세 공급가액') and has(w, '매출 에누리')), '토스 부가세 상세 내역', '토스쇼핑'),
 ]
 
