@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-14 14:54'
+RULES_VERSION = '2026-12-14 16:06'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -920,6 +920,55 @@ def parse_naverpay(wb, bk):
     bk.info.append(f'부가세: {fname} 사용')
 
 
+# ── 페이코 ─────────────────────────────────────────────────────────────
+def parse_payco(wb, bk):
+    """NHN페이코 '매출액&수수료' 시트 (경영지원팀 로우데이터 메모, 12/14)
+    매출 = 결제금액(부가세 포함)
+    수수료 = 결제수수료(공급가) + 부가세 열 (원본이 나눠 줌)
+    부가세 시트 = 결제수단에 '카드'가 있으면 17, 그 밖은 14"""
+    ws = next(w for w in wb if has(sheet_words(w), '가맹점결제일자'))
+    rows = list(ws.iter_rows(values_only=True))
+    hi = find_header(rows, '결제금액', '결제수수료', '상품명', '결제수단')
+    h = header_index(rows[hi])
+    g = lambda r, k: num(r[h[k]]) if k in h else 0
+    total = fee_t = vat_t = extra_t = pay_t = 0
+    pays, others = defaultdict(int), set()
+    for r in rows[hi + 1:]:
+        if not r or not str(r[h['승인일자']] or '').startswith('20'):
+            continue
+        sale, fee, vat = g(r, '결제금액'), g(r, '결제수수료'), g(r, '부가세')
+        extra = g(r, '무이자할부수수료') + g(r, '카드포인트수수료')
+        name = r[h['상품명']] or '배송비'
+        bk.add_gross('매출', None, name, sale)
+        bk.add('수수료', None, name, fee + extra, vat)
+        method = str(r[h['결제수단']] or '').strip()
+        tcode = '17' if '카드' in method else '14'
+        if tcode == '14':
+            others.add(method or '(빈칸)')
+        pays[tcode] += sale
+        total += sale; fee_t += fee; vat_t += vat; extra_t += extra
+        pay_t += g(r, '지급액')
+    for tcode, amt in pays.items():
+        bk.add_tax_gross(tcode, amt)
+
+    # 위쪽 요약표(결제금액·결제수수료·부가세)와 대조
+    si = next((i for i, r in enumerate(rows[:hi]) if r and '결제금액' in r and '지급액' in r), None)
+    if si is None:
+        bk.notes.append('요약표를 못 찾아 합계 대조를 못 함 — 페이코 화면 합계와 비교해 주세요')
+    else:
+        sh = header_index(rows[si])
+        want = tuple(num(rows[si + 1][sh[k]]) for k in ('결제금액', '결제수수료', '부가세'))
+        if want != (total, fee_t, vat_t):
+            bk.notes.append(f'거래 내역 합계(매출 {total:,} / 수수료 {fee_t:,} / 부가세 {vat_t:,})가 요약표'
+                            f'(매출 {want[0]:,} / 수수료 {want[1]:,} / 부가세 {want[2]:,})와 다름 — 취소 건 확인 필요')
+    if '지급액' in h and total - fee_t - vat_t - extra_t != pay_t:
+        bk.notes.append(f'지급액({pay_t:,})이 매출 − 수수료({total - fee_t - vat_t - extra_t:,})와 다름 — 확인 필요')
+    if extra_t:
+        bk.notes.append(f'무이자할부·카드포인트 수수료 {extra_t:,}원을 수수료에 더함 — 부가세 확인 필요')
+    if others:
+        bk.notes.append(f"카드가 아닌 결제수단({', '.join(sorted(others))})은 건별(14)로 넣음 — 확인 필요")
+
+
 # ── 토스쇼핑 ──────────────────────────────────────────────────────────
 TOSS_VAT_COLS = {'신용카드 과세 공급가액': '17', '현금영수증 발행 과세 공급가액': '31', '기타 매출 과세 공급가액': '14'}
 TOSS_ADJ_TAX = '14'   # 매출 에누리(토스 부담 할인) 차감 과세구분 — 토스 설명상 '기타 매출'에서 차감
@@ -1772,7 +1821,7 @@ CHANNEL_LIST = [
     ('네이버파이낸셜(주)', 'API', ''),
     ('(주)카카오', None, ''),
     ('에스케이스토아 주식회사', 'SK스토아', ''),
-    ('엔에이치엔페이코(주)', None, ''),
+    ('엔에이치엔페이코(주)', '페이코', ''),
     ('(주)티알엔', '쇼핑엔티', ''),
     ('Qoo10(큐텐)', None, ''),
     ('주식회사 레브잇(올웨이즈)', '올웨이즈', ''),
@@ -1823,7 +1872,7 @@ CHANNEL_LIST = [
 RAW_PENDING = {'CJ온스타일'}   # 공영·우리홈쇼핑 9월 원본(11/12), 오늘의집 11월 원본(12/03) 확인 완료
 
 # 원본으로 규칙은 만들었지만 경영지원팀 업로드 기준과 아직 대조 못 한 매출처 — '경영지원팀 확인 중' 표시.
-RULE_PENDING = {'네이버페이 자사몰', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
+RULE_PENDING = {'페이코', '네이버페이 자사몰', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
 
 # 변환 규칙은 있지만 화면 목록에서 숨길 것
 CHANNEL_HIDE = set()
@@ -1843,6 +1892,7 @@ CHANNELS = [
     ('카카오', lambda w: has(w, '판매정산금액') and has(w, '카카오할인금액합계'), parse_kakao),
     ('카카오 톡체크아웃', lambda w: has(w, '정산 예정금액') and has(w, '주 결제수수료') and has(w, '포인트 결제수수료'), parse_kakao_checkout),
     ('네이버페이 자사몰', lambda w: has(w, '정산기준금액') and has(w, '혜택금액') and has(w, '세금신고기준일'), parse_naverpay),
+    ('페이코', lambda w: has(w, '가맹점결제일자') and has(w, '무이자할부수수료'), parse_payco),
     ('토스쇼핑', lambda w: has(w, '수수료 기준금액') and has(w, '토스 부담 할인 금액'), parse_toss),
     ('알리익스프레스', lambda w: has(w, '비용 항목명') and has(w, '수수료 항목명') and has(w, '총액(KRW)'), parse_ali),
     ('삼성웰스토리', lambda w: has(w, '최종매입공급금액') and has(w, '최종매입VAT'), parse_welstory),
