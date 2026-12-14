@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-11 17:09'
+RULES_VERSION = '2026-12-14 13:03'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -866,17 +866,35 @@ TOSS_VAT_COLS = {'신용카드 과세 공급가액': '17', '현금영수증 발�
 TOSS_ADJ_TAX = '14'   # 매출 에누리(토스 부담 할인) 차감 과세구분 — 토스 설명상 '기타 매출'에서 차감
 
 
+def toss_enuri_first_line(bk, cut, disc_t, fee_t):
+    """매출 에누리를 매출·수수료 시트 첫 줄에서 한 번에 차감."""
+    if not cut:
+        return
+    sup, vat = split_vat(cut)
+    for s in ('매출', '수수료'):
+        if bk.rows[s]:
+            ds, dv = sup, vat
+            if s == '수수료' and cut == fee_t:   # 수수료 전액이 에누리 → 공급가·부가세 모두 0 으로
+                ds, dv = sum(r[2] for r in bk.rows[s]), sum(r[3] for r in bk.rows[s])
+            bk.rows[s][0][2] -= ds
+            bk.rows[s][0][3] -= dv
+    capped = f' (토스 부담 할인 {disc_t:,}원 중 수수료 합계 {fee_t:,}원까지만)' if disc_t > fee_t else ''
+    bk.info.append(f'매출 에누리 {cut:,}원{capped}을 매출·수수료 시트 첫 줄에서 차감')
+
+
 def parse_toss(wb, bk):
-    """토스쇼핑 정산 CSV + 부가세 '상세 내역'.
-    매출 = 수수료 기준금액 − 토스 부담 할인 금액 (토스 설명: 매출 에누리는 수수료 내에서 공제)
-    수수료 = 결제 수수료 + 상품 판매 수수료(각 부가세 포함) − 토스 부담 할인 금액
+    """토스쇼핑 건별정산내역 + 부가세 '상세 내역' (경영지원팀 12/14, 11월 추가설명).
+    매출 = 수수료 기준금액(= 주문금액 합계 + 쿠폰 할인 부담금) − 매출 에누리
+    수수료 = 결제 수수료 + 상품 판매 수수료(각 부가세 포함) − 매출 에누리
+    매출 에누리 = 토스 부담 할인 금액, 단 그 달 수수료 합계를 넘지 못함 (부가세 파일 '매출 에누리' 값)
+    차감은 줄마다 하지 않고 매출·수수료 시트의 첫 줄에서 한 번에
     부가세 = 상세 내역의 신용카드 17 / 현금영수증 31 / 기타 14 공급가, 매출 에누리는 14에서 차감"""
     ws = next(w for w in wb if has(sheet_words(w), '수수료 기준금액'))
     rows = list(ws.iter_rows(values_only=True))
     hi = find_header(rows, '수수료 기준금액', '상품 주문번호')
     h = header_index(rows[hi])
     g = lambda r, k: num(r[h[k]]) if k in h and len(r) > h[k] else 0
-    base_t = disc_t = 0
+    base_t = disc_t = fee_t = 0
     for r in rows[hi + 1:]:
         if not r or r[0] in (None, ''):
             continue
@@ -889,12 +907,10 @@ def parse_toss(wb, bk):
         pid = str(r[h['상품ID']] or '').split('.')[0]
         code = None if pid in ('', '0') else pid
         name = r[h['상품명']] or '배송비'
-        bk.add_gross('매출', code, name, base - disc)
-        ds, dv = split_vat(disc)
-        bk.add('수수료', code, name, fsup - ds, fvat - dv)
-        base_t += base; disc_t += disc
-    if disc_t:
-        bk.info.append(f'토스 부담 할인 {disc_t:,}원은 매출·수수료에서 차감')
+        bk.add_gross('매출', code, name, base)
+        bk.add('수수료', code, name, fsup, fvat)
+        base_t += base; disc_t += disc; fee_t += fsup + fvat
+    cut = max(min(disc_t, fee_t), 0)   # 매출 에누리는 수수료 합계까지
 
     cands = []
     for fname, vws in bk.companions.get('토스부가세', []):
@@ -909,6 +925,7 @@ def parse_toss(wb, bk):
         cands.append((fname, sup, vat_t, enuri, free))
     if not cands:
         bk.notes.append('토스 부가세 상세 내역 파일이 없어 부가세 시트를 비움 — 같은 달 파일을 같이 올려 주세요')
+        toss_enuri_first_line(bk, cut, disc_t, fee_t)
         return
     match = [c for c in cands if sum(c[1].values()) + c[2] + c[4] == base_t]
     fname, sup, vat_t, enuri, free = (match or cands)[0]
@@ -926,8 +943,10 @@ def parse_toss(wb, bk):
     if enuri:
         bk.add_tax_gross(TOSS_ADJ_TAX, enuri)
         bk.info.append(f'매출 에누리 {enuri:,}원을 부가세 시트 {TOSS_ADJ_TAX}({TAX_NAME.get(TOSS_ADJ_TAX, "")})에서 차감')
-    if -enuri != disc_t:
-        bk.notes.append(f'정산 토스 부담 할인({disc_t:,})과 부가세 파일 매출 에누리({enuri:,})가 다름 — 확인 필요')
+    if -enuri != cut:
+        bk.notes.append(f'매출 에누리 확인: 정산 계산값 {cut:,}원(토스 부담 할인 {disc_t:,} / 수수료 합계 {fee_t:,} 중 작은 값)과 '
+                        f'부가세 파일 {-enuri:,}원이 다름 — 부가세 파일 값으로 차감함')
+    toss_enuri_first_line(bk, -enuri, disc_t, fee_t)
     bk.used.add(fname)
     bk.info.append(f'부가세: {fname} 사용')
 
@@ -1539,9 +1558,9 @@ TEMU_TAX = '14'   # 결제수단 정보 없음
 def parse_temu(wb, bk):
     """테무 거래 내역(Order Payment·Refund·Advertising service fee 등):
     매출 = Order Payment 합계(제품 비용 + 기타=배송비), Refund는 마이너스 매출,
-    수수료 = Advertising service fee(전표에서 이커머스광고비 계정), 광고 = Others(주문처리지연 잡손실 등 — 전표에서 수정),
+    광고 = Advertising service fee, 수수료 = Others(주문처리지연 잡손실 등 — 전표에서 수정) (경영지원팀 12/14, 11/13 규칙을 뒤바꿈),
     Reserve/Released amount(보증금 이동, 합계 0)는 제외. 부가세 시트는 14(건별).
-    수수료 자료는 따로 없음, 광고비는 부가세 포함 ÷1.1 (경영지원팀 확인 11/13)."""
+    수수료 자료는 따로 없음, 광고비는 부가세 포함 ÷1.1."""
     ws = sheet(wb, '§', '거래 유형', '주문 ID', '총 제품 비용', '합계')
     rows = list(ws.iter_rows(values_only=True))
     hi = find_header(rows, '거래 유형', '주문 ID', '총 제품 비용', '합계')
@@ -1556,14 +1575,14 @@ def parse_temu(wb, bk):
         if kind in ('Order Payment', 'Refund'):
             bk.add_gross('매출', None, name, amt)
             names.append(str(name))
-        elif kind == 'Advertising service fee':   # 수수료 시트 → 전표에서 '이커머스광고비' 계정 (경영지원팀 11/13)
-            bk.add_gross('수수료', None, name, -amt)
+        elif kind == 'Advertising service fee':   # 광고 시트 (경영지원팀 12/14)
+            bk.add_gross('광고', None, name, -amt)
         elif kind in ('Reserve amount', 'Released amount'):
             skipped[kind][0] += 1; skipped[kind][1] += amt
         else:
-            bk.add_gross('광고', None, name, -amt)   # Others → 광고 시트 (경영지원팀 11/13)
+            bk.add_gross('수수료', None, name, -amt)   # Others → 수수료 시트 (경영지원팀 12/14)
             sup, vat = split_vat(-amt)
-            bk.notes.append(f"'{kind}' {-amt:,}원(공급가 {sup:,} / 부가세 {vat:,})을 광고 시트로 넣음 — "
+            bk.notes.append(f"'{kind}' {-amt:,}원(공급가 {sup:,} / 부가세 {vat:,})을 수수료 시트로 넣음 — "
                             "주문처리지연 잡손실이면 전표 입력 때 계정과 부가세를 같이 수정")
     found = [b for b in ESM_BRANDS if b in ' '.join(names)]
     # 계정: 살림백서 / 프로클 / 건기식(아우페·헤디안도 이 계정에서 판매 — 경영지원팀 11/13)
