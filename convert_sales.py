@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-15 15:42'
+RULES_VERSION = '2026-12-15 17:13'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -358,6 +358,50 @@ def parse_mobilians(wb, bk):
         bk.info.append(f"매출은 '{sale_ws[0].title}' 시트, 수수료는 '{fee_ws[0].title}' 시트 (귀속월이 달라 따로 받음)")
     if abs(sum(x[2] + x[3] for x in bk.rows['수수료']) - round(fee_t)) > 1:
         bk.info.append('수수료 원 단위 반올림으로 원본 합계와 1원 넘게 다름 — 세금계산서와 대조해 주세요')
+
+
+def parse_kurly(wb, bk):
+    """마켓컬리 (살림백서) — 경영지원팀 12/15, 11월 원본
+    '매출정산' 시트(구매확정 주문): 매출 = 주문금액 (컬리 쿠폰할인은 컬리 부담이라 안 뺌)
+    '수수료' 시트: 수수료 = 공급가 / 부가세 (원본 값 그대로, 부분취소는 마이너스)
+      → 11월 컬리 '판매수수료' 세금계산서 5,999,528 / 601,024와 같음. 상품명은 대표주문번호로 매출정산 시트에서 찾음
+    부가세 시트: 결제수단 정보가 없어서 전부 14(건별) — 확인 필요"""
+    sws = next(w for w in wb if has(sheet_words(w), '개별주문번호') and has(sheet_words(w), '주문금액'))
+    rows = list(sws.iter_rows(values_only=True))
+    hi = find_header(rows, '개별주문번호', '주문금액')
+    h = header_index(rows[hi])
+    names = {}
+    for r in rows[hi + 1:]:
+        if not r or not r[h['개별주문번호']]:
+            continue
+        amt = num(r[h['주문금액']])
+        if '취소' in str(r[h['주문상태']] or '') and amt > 0:
+            amt = -amt
+        sup, vat = split_vat(amt)
+        bk.add('매출', r[h['상품번호']], r[h['상품명']], sup, vat)
+        bk.add_tax_row('14', sup, vat)
+        names.setdefault(str(r[h['대표주문번호']]), (r[h['상품번호']], r[h['상품명']]))
+    fws = next((w for w in wb if has(sheet_words(w), '공급대가') and has(sheet_words(w), '대표주문번호')), None)
+    if fws is None:
+        bk.notes.append('수수료 시트가 없음 — 수수료 시트를 같은 파일에 넣어 주세요')
+        return
+    frows = list(fws.iter_rows(values_only=True))
+    fi = find_header(frows, '대표주문번호', '공급대가')
+    fh = header_index(frows[fi])
+    missing = 0
+    for r in frows[fi + 1:]:
+        if not r or not r[fh['대표주문번호']]:
+            continue
+        fs, fv = num(r[fh['공급가']]), num(r[fh['부가세']])
+        if not fs and not fv:
+            continue                                   # 역마진으로 수수료 0원인 줄
+        code, name = names.get(str(r[fh['대표주문번호']]), (None, None))
+        if name is None:
+            missing += 1
+            code, name = r[fh['상품코드']], f"상품코드 {r[fh['상품코드']]}"
+        bk.add('수수료', code, name, fs, fv)
+    if missing:
+        bk.info.append(f'수수료 {missing}줄은 매출정산 시트에 없는 주문(지난달 주문 부분취소 등)이라 상품명 대신 상품코드로 넣음')
 
 
 def parse_gs(wb, bk):
@@ -1812,7 +1856,7 @@ CHANNEL_LIST = [
     ('씨제이이엔엠(CJ오쇼핑)_살림백서', 'CJ온스타일', ''),
     ('(주)제이슨그룹', '제이슨딜', ''),
     ('테무(TEMU)', '테무', '건기식 계정 (아우페·헤디안도 판매)'),
-    ('마켓컬리_살림백서', None, ''),
+    ('마켓컬리_살림백서', '마켓컬리', ''),
     ('에스케이엠앤서비스 주식회사(베네피아)', '베네피아', ''),
     ('테무(살림백서)', '테무', ''),
     ('지마켓(newnuon)', None, ''),
@@ -1834,7 +1878,7 @@ CHANNEL_LIST = [
 RAW_PENDING = {'CJ온스타일'}   # 공영·우리홈쇼핑 9월 원본(11/12), 오늘의집 11월 원본(12/03) 확인 완료
 
 # 원본으로 규칙은 만들었지만 경영지원팀 업로드 기준과 아직 대조 못 한 매출처 — '경영지원팀 확인 중' 표시.
-RULE_PENDING = {'KG이니시스', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
+RULE_PENDING = {'마켓컬리', 'KG이니시스', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
 
 # 변환 규칙은 있지만 화면 목록에서 숨길 것
 CHANNEL_HIDE = set()
@@ -1842,6 +1886,7 @@ CHANNEL_HIDE = set()
 CHANNELS = [
     # (이름, 판별 함수, 변환 함수)
     ('SK스토아', lambda w: has(w, '위수탁수수료(공급가)'), parse_sk),
+    ('마켓컬리', lambda w: has(w, '개별주문번호') and has(w, '딜코드'), parse_kurly),
     ('KG이니시스', lambda w: has(w, '상점MID') and has(w, 'M포인트수수료'), parse_kg),
     ('KG모빌리언스', lambda w: has(w, '서비스ID') and has(w, '수수료(공급가+부가세)'), parse_mobilians),
     ('GS홈쇼핑', lambda w: has(w, '지급예정액') and has(w, '시스템재고'), parse_gs),
