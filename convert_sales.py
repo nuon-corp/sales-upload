@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-15 13:16'
+RULES_VERSION = '2026-12-15 15:42'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -64,6 +64,13 @@ def num(v):
     if v in (None, '', '-'):
         return 0
     return int(float(str(v).replace(',', '')))
+
+
+def fnum(v):
+    """소수점이 있는 금액('3,524.7375' 등) → float"""
+    if v in (None, '', '-'):
+        return 0.0
+    return float(str(v).replace(',', ''))
 
 
 def isdigit(v):
@@ -305,6 +312,52 @@ def parse_kg(wb, bk):
     fee_t = sum(x[2] + x[3] for x in bk.rows['수수료'])
     if sale_t - fee_t != pay_t:
         bk.notes.append(f'매출 − 수수료({sale_t - fee_t:,})가 지급액 합계({pay_t:,})와 다름 — 확인 필요')
+
+
+MOBILIANS_PAY_TAX = {'핸드폰결제': '14'}   # 휴대폰 결제 → 건별 (경영지원팀 확인 12/15, 수수료 원 단위 반올림도 확인)
+
+
+def parse_mobilians(wb, bk):
+    """KG모빌리언스 (자사몰 휴대폰결제) — 경영지원팀 12/15, 11월 원본
+    매출·수수료 조회 경로는 같지만 귀속월이 달라서 시트를 나눠 줌
+      '매출액' 시트(거래일자 기준): 매출 = 결제금액(부가세 포함), 부가세 시트 핸드폰결제 → 14
+      '수수료' 시트(정산일자 기준): 수수료 = 공급가 / 부가세 (원본 소수점 → 원 단위 반올림)
+    시트가 하나뿐이면 그 시트에서 매출·수수료 둘 다"""
+    sheets = [w for w in wb if has(sheet_words(w), '서비스ID') and has(sheet_words(w), '결제금액')]
+    sale_ws = [w for w in sheets if '매출' in w.title] or sheets[:1]
+    fee_ws = [w for w in sheets if '수수료' in w.title] or sheets[:1]
+    def data(ws):
+        rows = list(ws.iter_rows(values_only=True))
+        hi = find_header(rows, '결제금액', '거래상태')
+        h = header_index(rows[hi])
+        for r in rows[hi + 1:]:
+            if not r or not r[h['거래번호']]:
+                continue
+            sign = -1 if '취소' in str(r[h['거래상태']] or '') and num(r[h['결제금액']]) > 0 else 1
+            yield h, r, sign
+    other = set()
+    for ws in sale_ws:
+        for h, r, sign in data(ws):
+            sale = sign * num(r[h['결제금액']])
+            sup, vat = split_vat(sale)
+            bk.add('매출', None, r[h['상품명']] or '상품', sup, vat)
+            pay = str(r[h['결제수단']] or '').strip()
+            code = MOBILIANS_PAY_TAX.get(pay)
+            if code is None:
+                other.add(pay or '알 수 없음'); code = DEFAULT_TAX
+            bk.add_tax_row(code, sup, vat)
+    fee_t = 0.0
+    for ws in fee_ws:
+        for h, r, sign in data(ws):
+            fs, fv = sign * fnum(r[h['공급가']]), sign * fnum(r[h['부가세']])
+            bk.add('수수료', None, r[h['상품명']] or '상품', r0(fs), r0(fv))
+            fee_t += fs + fv
+    if other:
+        bk.notes.append(f"핸드폰결제 말고 다른 결제수단이 있음: {', '.join(sorted(other))} — 과세구분 확인 필요 (지금은 14)")
+    if sale_ws and fee_ws and sale_ws[0] is not fee_ws[0]:
+        bk.info.append(f"매출은 '{sale_ws[0].title}' 시트, 수수료는 '{fee_ws[0].title}' 시트 (귀속월이 달라 따로 받음)")
+    if abs(sum(x[2] + x[3] for x in bk.rows['수수료']) - round(fee_t)) > 1:
+        bk.info.append('수수료 원 단위 반올림으로 원본 합계와 1원 넘게 다름 — 세금계산서와 대조해 주세요')
 
 
 def parse_gs(wb, bk):
@@ -1773,6 +1826,7 @@ CHANNEL_LIST = [
     ('NS홈쇼핑', 'NS홈쇼핑', '아마란스 매출처명 확인 필요'),
     ('(주)케이지이니시스(KG이니시스)', 'KG이니시스', '00435 — 상점MID CAEnuon004'),
     ('KG이니시스(살림백서)', 'KG이니시스', '23294 — 상점MID로 계정 구분'),
+    ('(주)케이지모빌리언스', 'KG모빌리언스', '자사몰 휴대폰결제'),
 ]
 
 # 원본(raw) 파일로 아직 검증 안 한 매출처 — 화면 왼쪽 목록에 '원본 확인 중' 표시.
@@ -1789,6 +1843,7 @@ CHANNELS = [
     # (이름, 판별 함수, 변환 함수)
     ('SK스토아', lambda w: has(w, '위수탁수수료(공급가)'), parse_sk),
     ('KG이니시스', lambda w: has(w, '상점MID') and has(w, 'M포인트수수료'), parse_kg),
+    ('KG모빌리언스', lambda w: has(w, '서비스ID') and has(w, '수수료(공급가+부가세)'), parse_mobilians),
     ('GS홈쇼핑', lambda w: has(w, '지급예정액') and has(w, '시스템재고'), parse_gs),
     ('NS홈쇼핑', lambda w: (has(w, '최종 수수료매출') and has(w, 'NS부담 할인')) or has(w, '#쇼핑북광고비') or (has(w, '제휴사') and has(w, '특약매입')), parse_ns),
     ('넛지헬스케어캐시딜', lambda w: has(w, '판매수수료(C=A*B'), parse_nudge),
