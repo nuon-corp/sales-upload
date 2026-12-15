@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-14 16:06'
+RULES_VERSION = '2026-12-15 13:16'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -182,7 +182,6 @@ class Book:
         self.companions = {}   # 함께 올린 보조 파일 (예: 11번가 부가세신고내역) {키: [(파일명, 시트)]}
         self.used = set()      # 실제로 사용한 보조 파일 이름
         self.label = ''        # 채널 안 구분(브랜드 등) — 결과 파일명·화면에 붙음
-        self.customer = ''     # 품목리스트로 찾은 아마란스 매출처(거래처명) — 화면에서 정산 파일+품목리스트를 묶는 기준
         self.item_check = None # 품목리스트 확인 결과 → '원본파일명_품목확인.xlsx'
 
     def add(self, sheet_name, code, name, sup, vat, key=None):
@@ -256,6 +255,56 @@ def parse_sk(wb, bk):
         ship = sum(num(r[c]) for r in rows[hi + 1:hi + 3] if r and isdigit(r[0]))
         if ship:
             bk.notes.append(f'배송비 확인: 정산종합내역서에 고객부담배송비 {ship:,}원 — 이번 변환에는 미반영')
+
+
+# KG이니시스 상점 MID → 아마란스 매출처 (계정이 2개: 00435 (주)케이지이니시스(KG이니시스) / 23294 KG이니시스(살림백서))
+KG_MIDS = {'CAEnuon004': '00435'}   # 경영지원팀 12/15 확인. 23294 KG이니시스(살림백서) MID는 아직 모름
+KG_PAY_TAX = {'카드': '17'}   # 11월엔 카드결제만 있음. 다른 결제수단이 나오면 확인 필요로 표시
+
+
+def parse_kg(wb, bk):
+    """KG이니시스 (자사몰 PG) 정산내역 '매출액&수수료' 시트 (경영지원팀 12/15, 11월 원본)
+    매출 = 거래금액(카드 결제, 부가세 포함) + M포인트금액
+    수수료 = 공급가: 수수료 + 무이자수수료 + M포인트수수료 / 부가세: 부가세 + M포인트부가세 (원본 값 그대로)
+    매출 − 수수료 = 지급액
+    부가세 시트: 카드 → 17"""
+    ws = next(w for w in wb if has(sheet_words(w), '상점MID') and has(sheet_words(w), '지급액'))
+    rows = list(ws.iter_rows(values_only=True))
+    hi = find_header(rows, '상점MID', '거래금액')
+    h = header_index(rows[hi])
+    g = lambda r, k: num(r[h[k]]) if k in h else 0
+    mids, other_pay, pay_t, sale_t = set(), set(), 0, 0
+    for r in rows[hi + 1:]:
+        if not r or not r[h['상점MID']]:
+            continue                                   # 합계 줄
+        mids.add(str(r[h['상점MID']]).strip())
+        sale = g(r, '거래금액') + g(r, 'M포인트금액')
+        fsup = g(r, '수수료') + g(r, '무이자수수료') + g(r, 'M포인트수수료')
+        fvat = g(r, '부가세') + g(r, 'M포인트부가세')
+        state = str(r[h['상태']] or '').strip() if '상태' in h else '승인'
+        if state != '승인' and sale > 0:               # 취소 건이 양수로 나오면 매출에서 뺌
+            sale, fsup, fvat = -sale, -fsup, -fvat
+        name = r[h['상품명']] or '상품'
+        sup, vat = split_vat(sale)
+        bk.add('매출', None, name, sup, vat)
+        pay = '카드' if r[h['카드']] else str(r[h['간편결제구분']] or '')
+        code = KG_PAY_TAX.get('카드' if r[h['카드']] else pay)
+        if code is None:
+            other_pay.add(pay or '알 수 없음')
+            code = DEFAULT_TAX
+        bk.add_tax_row(code, sup, vat)
+        bk.add('수수료', None, name, fsup, fvat)
+        sale_t += sale
+        pay_t += g(r, '지급액') * (1 if state == '승인' or g(r, '지급액') < 0 else -1)
+    bk.label = '·'.join(KG_MIDS.get(m, m) for m in sorted(mids))
+    unknown = [m for m in mids if m not in KG_MIDS]
+    if unknown:
+        bk.notes.append(f"상점MID {', '.join(sorted(unknown))}가 어느 아마란스 매출처(00435 / 23294)인지 아직 모름 — 업로드할 매출처 확인")
+    if other_pay:
+        bk.notes.append(f"카드 말고 다른 결제수단이 있음: {', '.join(sorted(other_pay))} — 과세구분 확인 필요 (지금은 14로 넣음)")
+    fee_t = sum(x[2] + x[3] for x in bk.rows['수수료'])
+    if sale_t - fee_t != pay_t:
+        bk.notes.append(f'매출 − 수수료({sale_t - fee_t:,})가 지급액 합계({pay_t:,})와 다름 — 확인 필요')
 
 
 def parse_gs(wb, bk):
@@ -861,148 +910,22 @@ def parse_kakao_checkout(wb, bk):
     bk.info.append(f"부가세: '{vws.title}' 시트 사용 · 수수료 {fee_t:,}원(부가세 포함으로 봄)")
 
 
-# ── 네이버페이 (자사몰) ────────────────────────────────────────────────
-NAVERPAY_VAT_COLS = {'신용카드 매출전표': '17', '현금영수증(소득공제)': '31', '현금영수증(지출증빙)': '31',
-                     '현금영수증(발행 제외)': '14', '기타': '14'}
-
-
-def parse_naverpay(wb, bk):
-    """네이버페이(자사몰) '매출액&수수료' 시트 + 'vat내역' 시트 (경영지원팀 12/14)
-    매출 = 정산기준금액(부가세 포함)
-    수수료 = 수수료 열의 부호를 뒤집음 (원본은 음수, 업로드는 양수 · 부가세 포함)
-    부가세 = vat내역의 신용카드 17 / 현금영수증 31 / 기타 14"""
-    ws = next(w for w in wb if has(sheet_words(w), '정산기준금액'))
-    rows = list(ws.iter_rows(values_only=True))
-    hi = find_header(rows, '정산기준금액', '수수료', '상품명')
-    h = header_index(rows[hi])
-    total = fee_t = bene_t = pay_t = 0
-    for r in rows[hi + 1:]:
-        if not r or r[h['상품주문번호']] in (None, ''):
-            continue
-        sale, fee = num(r[h['정산기준금액']]), -num(r[h['수수료']])
-        name = r[h['상품명']] or '배송비'
-        bk.add_gross('매출', None, name, sale)
-        bk.add_gross('수수료', None, name, fee)
-        total += sale; fee_t += fee
-        bene_t += num(r[h['혜택금액']]) if '혜택금액' in h else 0
-        pay_t += num(r[h['정산예정금액']]) if '정산예정금액' in h else 0
-    if bene_t:
-        bk.notes.append(f'혜택금액 {bene_t:,}원이 있음 — 매출·수수료에 반영하지 않음, 처리 규칙 확인 필요')
-    if '정산예정금액' in h and total - fee_t + bene_t != pay_t:
-        bk.notes.append(f'정산예정금액({pay_t:,})이 매출 − 수수료({total - fee_t:,})와 다름 — 확인 필요')
-    bk.info.append(f'수수료 {fee_t:,}원 (원본 음수 → 양수, 부가세 포함)')
-
-    found = bk.companions.get('네이버페이부가세', [])
-    if not found:
-        bk.notes.append('네이버페이 부가세(vat내역)가 없어 부가세 시트를 비움 — vat내역 시트를 같은 파일에 넣어 주세요')
-        return
-    cands = []
-    for fname, vws in found:
-        vrows = list(vws.iter_rows(values_only=True))
-        vi = find_header(vrows, '과세매출금액', '신용카드 매출전표')
-        vh = header_index(vrows[vi])
-        vdata = [r for r in vrows[vi + 1:] if r and str(r[vh['부가세 신고기간']] or '').startswith('20')]
-        col = lambda k, vdata=vdata, vh=vh: sum(num(r[vh[k]]) for r in vdata) if k in vh else 0
-        cands.append((fname, col))
-    fname, col = next((c for c in cands if c[1]('과세매출금액') == total), cands[0])
-    for k, tcode in NAVERPAY_VAT_COLS.items():
-        if col(k):
-            bk.add_tax_gross(tcode, col(k))
-    if col('과세매출금액') != total:
-        bk.notes.append(f"매출({total:,})과 부가세 과세매출({col('과세매출금액'):,})이 다름 — 확인 필요")
-    if sum(col(k) for k in NAVERPAY_VAT_COLS) != col('과세매출금액'):
-        bk.notes.append('부가세 결제수단 합계가 과세매출금액과 다름 — 확인 필요')
-    if col('면세매출금액'):
-        bk.notes.append('네이버페이 부가세에 면세매출이 있음 — 처리 규칙 확인 필요')
-    if col('현금영수증(발행 제외)'):
-        bk.notes.append('현금영수증(발행 제외) 금액을 건별(14)로 넣음 — 확인 필요')
-    bk.used.add(fname)
-    bk.info.append(f'부가세: {fname} 사용')
-
-
-# ── 페이코 ─────────────────────────────────────────────────────────────
-def parse_payco(wb, bk):
-    """NHN페이코 '매출액&수수료' 시트 (경영지원팀 로우데이터 메모, 12/14)
-    매출 = 결제금액(부가세 포함)
-    수수료 = 결제수수료(공급가) + 부가세 열 (원본이 나눠 줌)
-    부가세 시트 = 결제수단에 '카드'가 있으면 17, 그 밖은 14"""
-    ws = next(w for w in wb if has(sheet_words(w), '가맹점결제일자'))
-    rows = list(ws.iter_rows(values_only=True))
-    hi = find_header(rows, '결제금액', '결제수수료', '상품명', '결제수단')
-    h = header_index(rows[hi])
-    g = lambda r, k: num(r[h[k]]) if k in h else 0
-    total = fee_t = vat_t = extra_t = pay_t = 0
-    pays, others = defaultdict(int), set()
-    for r in rows[hi + 1:]:
-        if not r or not str(r[h['승인일자']] or '').startswith('20'):
-            continue
-        sale, fee, vat = g(r, '결제금액'), g(r, '결제수수료'), g(r, '부가세')
-        extra = g(r, '무이자할부수수료') + g(r, '카드포인트수수료')
-        name = r[h['상품명']] or '배송비'
-        bk.add_gross('매출', None, name, sale)
-        bk.add('수수료', None, name, fee + extra, vat)
-        method = str(r[h['결제수단']] or '').strip()
-        tcode = '17' if '카드' in method else '14'
-        if tcode == '14':
-            others.add(method or '(빈칸)')
-        pays[tcode] += sale
-        total += sale; fee_t += fee; vat_t += vat; extra_t += extra
-        pay_t += g(r, '지급액')
-    for tcode, amt in pays.items():
-        bk.add_tax_gross(tcode, amt)
-
-    # 위쪽 요약표(결제금액·결제수수료·부가세)와 대조
-    si = next((i for i, r in enumerate(rows[:hi]) if r and '결제금액' in r and '지급액' in r), None)
-    if si is None:
-        bk.notes.append('요약표를 못 찾아 합계 대조를 못 함 — 페이코 화면 합계와 비교해 주세요')
-    else:
-        sh = header_index(rows[si])
-        want = tuple(num(rows[si + 1][sh[k]]) for k in ('결제금액', '결제수수료', '부가세'))
-        if want != (total, fee_t, vat_t):
-            bk.notes.append(f'거래 내역 합계(매출 {total:,} / 수수료 {fee_t:,} / 부가세 {vat_t:,})가 요약표'
-                            f'(매출 {want[0]:,} / 수수료 {want[1]:,} / 부가세 {want[2]:,})와 다름 — 취소 건 확인 필요')
-    if '지급액' in h and total - fee_t - vat_t - extra_t != pay_t:
-        bk.notes.append(f'지급액({pay_t:,})이 매출 − 수수료({total - fee_t - vat_t - extra_t:,})와 다름 — 확인 필요')
-    if extra_t:
-        bk.notes.append(f'무이자할부·카드포인트 수수료 {extra_t:,}원을 수수료에 더함 — 부가세 확인 필요')
-    if others:
-        bk.notes.append(f"카드가 아닌 결제수단({', '.join(sorted(others))})은 건별(14)로 넣음 — 확인 필요")
-
-
 # ── 토스쇼핑 ──────────────────────────────────────────────────────────
 TOSS_VAT_COLS = {'신용카드 과세 공급가액': '17', '현금영수증 발행 과세 공급가액': '31', '기타 매출 과세 공급가액': '14'}
 TOSS_ADJ_TAX = '14'   # 매출 에누리(토스 부담 할인) 차감 과세구분 — 토스 설명상 '기타 매출'에서 차감
 
 
-def toss_enuri_first_line(bk, cut, disc_t, fee_t):
-    """매출 에누리를 매출·수수료 시트 첫 줄에서 한 번에 차감."""
-    if not cut:
-        return
-    sup, vat = split_vat(cut)
-    for s in ('매출', '수수료'):
-        if bk.rows[s]:
-            ds, dv = sup, vat
-            if s == '수수료' and cut == fee_t:   # 수수료 전액이 에누리 → 공급가·부가세 모두 0 으로
-                ds, dv = sum(r[2] for r in bk.rows[s]), sum(r[3] for r in bk.rows[s])
-            bk.rows[s][0][2] -= ds
-            bk.rows[s][0][3] -= dv
-    capped = f' (토스 부담 할인 {disc_t:,}원 중 수수료 합계 {fee_t:,}원까지만)' if disc_t > fee_t else ''
-    bk.info.append(f'매출 에누리 {cut:,}원{capped}을 매출·수수료 시트 첫 줄에서 차감')
-
-
 def parse_toss(wb, bk):
-    """토스쇼핑 건별정산내역 + 부가세 '상세 내역' (경영지원팀 12/14, 11월 추가설명).
-    매출 = 수수료 기준금액(= 주문금액 합계 + 쿠폰 할인 부담금) − 매출 에누리
-    수수료 = 결제 수수료 + 상품 판매 수수료(각 부가세 포함) − 매출 에누리
-    매출 에누리 = 토스 부담 할인 금액, 단 그 달 수수료 합계를 넘지 못함 (부가세 파일 '매출 에누리' 값)
-    차감은 줄마다 하지 않고 매출·수수료 시트의 첫 줄에서 한 번에
+    """토스쇼핑 정산 CSV + 부가세 '상세 내역'.
+    매출 = 수수료 기준금액 − 토스 부담 할인 금액 (토스 설명: 매출 에누리는 수수료 내에서 공제)
+    수수료 = 결제 수수료 + 상품 판매 수수료(각 부가세 포함) − 토스 부담 할인 금액
     부가세 = 상세 내역의 신용카드 17 / 현금영수증 31 / 기타 14 공급가, 매출 에누리는 14에서 차감"""
     ws = next(w for w in wb if has(sheet_words(w), '수수료 기준금액'))
     rows = list(ws.iter_rows(values_only=True))
     hi = find_header(rows, '수수료 기준금액', '상품 주문번호')
     h = header_index(rows[hi])
     g = lambda r, k: num(r[h[k]]) if k in h and len(r) > h[k] else 0
-    base_t = disc_t = fee_t = 0
+    base_t = disc_t = 0
     for r in rows[hi + 1:]:
         if not r or r[0] in (None, ''):
             continue
@@ -1015,10 +938,12 @@ def parse_toss(wb, bk):
         pid = str(r[h['상품ID']] or '').split('.')[0]
         code = None if pid in ('', '0') else pid
         name = r[h['상품명']] or '배송비'
-        bk.add_gross('매출', code, name, base)
-        bk.add('수수료', code, name, fsup, fvat)
-        base_t += base; disc_t += disc; fee_t += fsup + fvat
-    cut = max(min(disc_t, fee_t), 0)   # 매출 에누리는 수수료 합계까지
+        bk.add_gross('매출', code, name, base - disc)
+        ds, dv = split_vat(disc)
+        bk.add('수수료', code, name, fsup - ds, fvat - dv)
+        base_t += base; disc_t += disc
+    if disc_t:
+        bk.info.append(f'토스 부담 할인 {disc_t:,}원은 매출·수수료에서 차감')
 
     cands = []
     for fname, vws in bk.companions.get('토스부가세', []):
@@ -1033,7 +958,6 @@ def parse_toss(wb, bk):
         cands.append((fname, sup, vat_t, enuri, free))
     if not cands:
         bk.notes.append('토스 부가세 상세 내역 파일이 없어 부가세 시트를 비움 — 같은 달 파일을 같이 올려 주세요')
-        toss_enuri_first_line(bk, cut, disc_t, fee_t)
         return
     match = [c for c in cands if sum(c[1].values()) + c[2] + c[4] == base_t]
     fname, sup, vat_t, enuri, free = (match or cands)[0]
@@ -1051,10 +975,8 @@ def parse_toss(wb, bk):
     if enuri:
         bk.add_tax_gross(TOSS_ADJ_TAX, enuri)
         bk.info.append(f'매출 에누리 {enuri:,}원을 부가세 시트 {TOSS_ADJ_TAX}({TAX_NAME.get(TOSS_ADJ_TAX, "")})에서 차감')
-    if -enuri != cut:
-        bk.notes.append(f'매출 에누리 확인: 정산 계산값 {cut:,}원(토스 부담 할인 {disc_t:,} / 수수료 합계 {fee_t:,} 중 작은 값)과 '
-                        f'부가세 파일 {-enuri:,}원이 다름 — 부가세 파일 값으로 차감함')
-    toss_enuri_first_line(bk, -enuri, disc_t, fee_t)
+    if -enuri != disc_t:
+        bk.notes.append(f'정산 토스 부담 할인({disc_t:,})과 부가세 파일 매출 에누리({enuri:,})가 다름 — 확인 필요')
     bk.used.add(fname)
     bk.info.append(f'부가세: {fname} 사용')
 
@@ -1278,45 +1200,32 @@ def _won(v):
 
 
 def parse_ali(wb, bk):
-    """알리익스프레스: 세금계산서가 여러 장이라 시트가 나뉘어 올 수 있음 (Aliexpress_1 + 제휴수수료 시트, 12/11).
-    비용 항목명·수수료 항목명·총액(KRW) 열이 있는 시트를 모두 읽음.
-      매출 = '판매'(상품 결제액·환불)
-      수수료 = 'AliExpress 비용' 중 상품 결제 수수료 (세금 포함 → ÷1.1)
-      광고 = 제휴 수수료(공급가) + 제휴 수수료 부가세 (주문·상품별로 묶음) + 원본 '광고' 시트 비용 합계(있으면)
-      캠페인 커미션 시트·행은 제외 (경영지원팀 지시)"""
+    """알리익스프레스: 거래명세서 행 단위. 매출 = '판매'(상품 결제액·환불), 수수료 = 'AliExpress 비용'
+    (세금 포함 금액은 ÷1.1, 제휴 수수료는 공급가·부가세 행을 주문별로 묶음), 광고 = 광고 시트 비용 합계."""
+    ws = sheet(wb, 'Aliexpress', '비용 항목명', '수수료 항목명', '총액(KRW)')
+    rows = list(ws.iter_rows(values_only=True))
+    hi = find_header(rows, '비용 항목명', '수수료 항목명', '총액(KRW)')
+    h = header_index(rows[hi])
     accounts = set()
-    aff = defaultdict(lambda: [0, 0, ''])   # (주문, 제품 ID) → [제휴 수수료, 제휴 수수료 부가세, 상품명]
-    skipped = defaultdict(int)
-    n_sheets = 0
-    for ws in wb:
-        rows = list(ws.iter_rows(values_only=True))
-        try:
-            hi = find_header(rows, '비용 항목명', '수수료 항목명', '총액(KRW)')
-        except StopIteration:
+    aff = defaultdict(lambda: [0, 0, ''])   # (주문 ID, 제품 ID) → [제휴 수수료, 제휴 수수료 부가세, 상품명]
+    for r in rows[hi + 1:]:
+        kind, item = r[h['비용 항목명']], str(r[h['수수료 항목명']] or '')
+        if not kind:
             continue
-        n_sheets += 1
-        h = header_index(rows[hi])
-        for r in rows[hi + 1:]:
-            kind, item = r[h['비용 항목명']], str(r[h['수수료 항목명']] or '')
-            if not kind:
-                continue
-            m = re.search(r'SETTLE_(\d+)_', str(r[h['정산 기간 ID']] or ''))
-            if m:
-                accounts.add(m.group(1))
-            code, name, amt = r[h['제품 ID']], r[h['아이템 이름']], _won(r[h['총액(KRW)']])
-            if kind == '판매':
-                bk.add_gross('매출', code, name, amt)
-            elif item.startswith('제휴 수수료'):
-                order = r[h['주문 ID']] or r[h['비고']]   # 제휴수수료 시트는 주문 ID가 비어 있고 비고에 거래번호
-                k = (order, code)
-                aff[k][1 if '부가세' in item else 0] += -amt
-                aff[k][2] = name
-            elif '커미션' in item:
-                skipped[item] += amt
-            else:
-                bk.add_gross('수수료', code, name, -amt)
+        m = re.search(r'SETTLE_(\d+)_', str(r[h['정산 기간 ID']] or ''))
+        if m:
+            accounts.add(m.group(1))
+        code, name, amt = r[h['제품 ID']], r[h['아이템 이름']], _won(r[h['총액(KRW)']])
+        if kind == '판매':
+            bk.add_gross('매출', code, name, amt)
+        elif item.startswith('제휴 수수료'):
+            k = (r[h['주문 ID']], code)
+            aff[k][1 if '부가세' in item else 0] += -amt
+            aff[k][2] = name
+        else:
+            bk.add_gross('수수료', code, name, -amt)
     for (_, code), (sup, vat, name) in aff.items():
-        bk.add('광고', code, name, sup, vat)
+        bk.add('수수료', code, name, sup, vat)
     bk.label = '·'.join(ALI_ACCOUNTS.get(a, a) for a in sorted(accounts))
     bk.tax_from_sales(ALI_TAX)
     ad = sheet(wb, '광고', '비용', '클릭 수')
@@ -1326,9 +1235,6 @@ def parse_ali(wb, bk):
         total = sum(_won(r[ah['비용']]) for r in arows if re.match(r'\d{4}-\d{2}-\d{2}', str(r[ah['날짜']] or '')))
         if total:
             bk.add_gross('광고', None, '알리익스프레스 광고비', total)   # 원본 '광고' 시트 비용 합계 (상품명 칸 없음, 경영지원팀 지정 이름 11/13)
-    bk.info.append(f'알리 거래 시트 {n_sheets}개 합산 · 수수료 = 상품 결제 수수료, 광고 = 제휴 수수료(+부가세)')
-    for item, amt in skipped.items():
-        bk.info.append(f'{item} {-amt:,}원은 업로드에서 제외')
     bk.info.append(f'부가세 시트: 결제수단 정보가 없어 {TAX_NAME[ALI_TAX]}({ALI_TAX})로 넣음')
 
 
@@ -1666,9 +1572,9 @@ TEMU_TAX = '14'   # 결제수단 정보 없음
 def parse_temu(wb, bk):
     """테무 거래 내역(Order Payment·Refund·Advertising service fee 등):
     매출 = Order Payment 합계(제품 비용 + 기타=배송비), Refund는 마이너스 매출,
-    광고 = Advertising service fee, 수수료 = Others(주문처리지연 잡손실 등 — 전표에서 수정) (경영지원팀 12/14, 11/13 규칙을 뒤바꿈),
+    수수료 = Advertising service fee(전표에서 이커머스광고비 계정), 광고 = Others(주문처리지연 잡손실 등 — 전표에서 수정),
     Reserve/Released amount(보증금 이동, 합계 0)는 제외. 부가세 시트는 14(건별).
-    수수료 자료는 따로 없음, 광고비는 부가세 포함 ÷1.1."""
+    수수료 자료는 따로 없음, 광고비는 부가세 포함 ÷1.1 (경영지원팀 확인 11/13)."""
     ws = sheet(wb, '§', '거래 유형', '주문 ID', '총 제품 비용', '합계')
     rows = list(ws.iter_rows(values_only=True))
     hi = find_header(rows, '거래 유형', '주문 ID', '총 제품 비용', '합계')
@@ -1683,14 +1589,14 @@ def parse_temu(wb, bk):
         if kind in ('Order Payment', 'Refund'):
             bk.add_gross('매출', None, name, amt)
             names.append(str(name))
-        elif kind == 'Advertising service fee':   # 광고 시트 (경영지원팀 12/14)
-            bk.add_gross('광고', None, name, -amt)
+        elif kind == 'Advertising service fee':   # 수수료 시트 → 전표에서 '이커머스광고비' 계정 (경영지원팀 11/13)
+            bk.add_gross('수수료', None, name, -amt)
         elif kind in ('Reserve amount', 'Released amount'):
             skipped[kind][0] += 1; skipped[kind][1] += amt
         else:
-            bk.add_gross('수수료', None, name, -amt)   # Others → 수수료 시트 (경영지원팀 12/14)
+            bk.add_gross('광고', None, name, -amt)   # Others → 광고 시트 (경영지원팀 11/13)
             sup, vat = split_vat(-amt)
-            bk.notes.append(f"'{kind}' {-amt:,}원(공급가 {sup:,} / 부가세 {vat:,})을 수수료 시트로 넣음 — "
+            bk.notes.append(f"'{kind}' {-amt:,}원(공급가 {sup:,} / 부가세 {vat:,})을 광고 시트로 넣음 — "
                             "주문처리지연 잡손실이면 전표 입력 때 계정과 부가세를 같이 수정")
     found = [b for b in ESM_BRANDS if b in ' '.join(names)]
     # 계정: 살림백서 / 프로클 / 건기식(아우페·헤디안도 이 계정에서 판매 — 경영지원팀 11/13)
@@ -1821,12 +1727,12 @@ CHANNEL_LIST = [
     ('네이버파이낸셜(주)', 'API', ''),
     ('(주)카카오', None, ''),
     ('에스케이스토아 주식회사', 'SK스토아', ''),
-    ('엔에이치엔페이코(주)', '페이코', ''),
+    ('엔에이치엔페이코(주)', None, ''),
     ('(주)티알엔', '쇼핑엔티', ''),
     ('Qoo10(큐텐)', None, ''),
     ('주식회사 레브잇(올웨이즈)', '올웨이즈', ''),
     ('(주)버킷플레이스', '오늘의집', ''),
-    ('네이버페이(자사몰)', '네이버페이 자사몰', ''),
+    ('네이버페이(자사몰)', None, ''),
     ('지마켓-지마켓(프로클)', 'G마켓', ''),
     ('지마켓-옥션(프로클)', '옥션', ''),
     ('(주)지에스리테일홈쇼핑', 'GS홈쇼핑', ''),
@@ -1839,8 +1745,8 @@ CHANNEL_LIST = [
     ('(주)카카오_살림백서(카카오톡스토어)', '카카오', ''),
     ('(주)카카오_살림백서(선물하기)', '카카오', '선물하기 부가세 시트 같이 넣기'),
     ('(주)카카오_살림백서(톡체크아웃)', '카카오 톡체크아웃', '자사몰 톡체크아웃'),
-    ('네이버페이(살림백서)_np_hsuwx956659', '네이버페이 자사몰', ''),
-    ('네이버페이(살림백서_np_fvctr791550)', '네이버페이 자사몰', ''),
+    ('네이버페이(살림백서)_np_hsuwx956659', None, ''),
+    ('네이버페이(살림백서_np_fvctr791550)', None, ''),
     ('(주) 엘지씨엔에스', '(주) 엘지씨엔에스', ''),
     ('넛지헬스케어(주)', '넛지헬스케어캐시딜', ''),
     ('네이버파이낸셜(주)_아우페', 'API', ''),
@@ -1865,6 +1771,8 @@ CHANNEL_LIST = [
     ('(주)카카오_프로클(카카오톡스토어)', '카카오', ''),
     ('주식회사 화해글로벌', None, ''),
     ('NS홈쇼핑', 'NS홈쇼핑', '아마란스 매출처명 확인 필요'),
+    ('(주)케이지이니시스(KG이니시스)', 'KG이니시스', '00435 — 상점MID CAEnuon004'),
+    ('KG이니시스(살림백서)', 'KG이니시스', '23294 — 상점MID로 계정 구분'),
 ]
 
 # 원본(raw) 파일로 아직 검증 안 한 매출처 — 화면 왼쪽 목록에 '원본 확인 중' 표시.
@@ -1872,7 +1780,7 @@ CHANNEL_LIST = [
 RAW_PENDING = {'CJ온스타일'}   # 공영·우리홈쇼핑 9월 원본(11/12), 오늘의집 11월 원본(12/03) 확인 완료
 
 # 원본으로 규칙은 만들었지만 경영지원팀 업로드 기준과 아직 대조 못 한 매출처 — '경영지원팀 확인 중' 표시.
-RULE_PENDING = {'페이코', '네이버페이 자사몰', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
+RULE_PENDING = {'KG이니시스', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
 
 # 변환 규칙은 있지만 화면 목록에서 숨길 것
 CHANNEL_HIDE = set()
@@ -1880,6 +1788,7 @@ CHANNEL_HIDE = set()
 CHANNELS = [
     # (이름, 판별 함수, 변환 함수)
     ('SK스토아', lambda w: has(w, '위수탁수수료(공급가)'), parse_sk),
+    ('KG이니시스', lambda w: has(w, '상점MID') and has(w, 'M포인트수수료'), parse_kg),
     ('GS홈쇼핑', lambda w: has(w, '지급예정액') and has(w, '시스템재고'), parse_gs),
     ('NS홈쇼핑', lambda w: (has(w, '최종 수수료매출') and has(w, 'NS부담 할인')) or has(w, '#쇼핑북광고비') or (has(w, '제휴사') and has(w, '특약매입')), parse_ns),
     ('넛지헬스케어캐시딜', lambda w: has(w, '판매수수료(C=A*B'), parse_nudge),
@@ -1891,8 +1800,6 @@ CHANNELS = [
     ('11번가', lambda w: has(w, '판매금액합계') and has(w, '공제금액합계') and has(w, '할인쿠폰이용료'), parse_11st),
     ('카카오', lambda w: has(w, '판매정산금액') and has(w, '카카오할인금액합계'), parse_kakao),
     ('카카오 톡체크아웃', lambda w: has(w, '정산 예정금액') and has(w, '주 결제수수료') and has(w, '포인트 결제수수료'), parse_kakao_checkout),
-    ('네이버페이 자사몰', lambda w: has(w, '정산기준금액') and has(w, '혜택금액') and has(w, '세금신고기준일'), parse_naverpay),
-    ('페이코', lambda w: has(w, '가맹점결제일자') and has(w, '무이자할부수수료'), parse_payco),
     ('토스쇼핑', lambda w: has(w, '수수료 기준금액') and has(w, '토스 부담 할인 금액'), parse_toss),
     ('알리익스프레스', lambda w: has(w, '비용 항목명') and has(w, '수수료 항목명') and has(w, '총액(KRW)'), parse_ali),
     ('삼성웰스토리', lambda w: has(w, '최종매입공급금액') and has(w, '최종매입VAT'), parse_welstory),
@@ -1915,7 +1822,6 @@ CHANNELS = [
 COMPANIONS = [
     ('11번가부가세', lambda w: has(w, '부가세신고내역상세') and has(w, '[정산]스토어묶음할인'), '11번가 부가세신고내역', '11번가'),
     ('카카오부가세', lambda w: has(w, '수수료차감금액') and has(w, '과세매출금액') and has(w, '판매자번호'), '카카오 부가세 파일', '카카오'),
-    ('네이버페이부가세', lambda w: has(w, '과세매출금액') and has(w, '신용카드 매출전표'), '네이버페이 부가세 내역', '네이버페이 자사몰'),
     ('토스부가세', lambda w: has(w, '토스쇼핑 매출 에누리') or (has(w, '기타 매출 과세 공급가액') and has(w, '매출 에누리')), '토스 부가세 상세 내역', '토스쇼핑'),
 ]
 
@@ -1942,21 +1848,14 @@ def looks_different(a, b):
 
 
 def write_item_check(out, ch, check):
-    """원본파일명_품목확인.xlsx — 확인필요(이름이 많이 다름) / 이름변경 / 미등록품목(= 품목 일괄 업로드 양식 그대로) / 미등록_참고."""
-    sheets = []
-    if check['new']:   # 양식 파일 그대로 만들고 시트 이름만 바꿈 → 이 시트를 그대로 품목 업로드에 쓸 수 있음
-        write_item_register(out, check['register'])
-        wb = openpyxl.load_workbook(out)
-        wb.worksheets[0].title = '미등록품목'
-    else:
-        wb = openpyxl.Workbook()
-        wb.remove(wb.active)
-    if check['changed']:
-        ws = wb.create_sheet('이름변경')
-        ws.append(['상품코드', '원래 상품명(SCM)', '바꾼 상품명(아마란스 등록 이름)', '줄 수'])
-        for r in check['changed']:
-            ws.append(r)
-        sheets.append((ws, (16, 60, 60, 8)))
+    """원본파일명_품목확인.xlsx — 확인필요(이름이 많이 다름) / 이름변경 / 미등록품목."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = '이름변경'
+    ws.append(['상품코드', '원래 상품명(SCM)', '바꾼 상품명(아마란스 등록 이름)', '줄 수'])
+    for r in check['changed']:
+        ws.append(r)
+    sheets = [(ws, (16, 60, 60, 8))]
     if check['suspect']:
         w = wb.create_sheet('확인필요', 0)
         w.append(['상품코드', '이번 상품명(SCM, 그대로 둠)', '아마란스 등록 이름', '줄 수'])
@@ -1966,15 +1865,16 @@ def write_item_check(out, ch, check):
         w.append(['같은 상품이면: 업로드 후 미매핑 화면에서 등록 품목에 연결 / 다른 상품이면: 미매핑 화면에서 신규 등록'])
         sheets.append((w, (16, 60, 60, 8)))
     if check['new']:
-        w = wb.create_sheet('미등록_참고')
+        w = wb.create_sheet('미등록품목')
         w.append(['상품코드', '상품명 (아마란스에 없음)', '줄 수', '프로젝트코드(추정)', '프로젝트명(추정)',
                   '추정에 쓴 등록 품목', '비슷한 정도(0~1)'])
         for r in check['new']:
             w.append(r)
         w.append([])
-        w.append(['미등록품목 시트는 품목 일괄 업로드 양식 그대로예요 — 노란 칸(구분·부서·프로젝트)만 확인하고 품목관리 > 품목 엑셀 업로드. '
-                  '프로젝트는 비슷한 등록 품목을 보고 넣은 추정값이라 확인 필요 — 비슷한 정도가 0.6 미만이면 비워 둠.'])
+        w.append(['미매핑 화면에서 등록하거나, 상태줄 [품목등록] 파일(품목 일괄 업로드 양식)로 한꺼번에 올리세요. 프로젝트는 비슷한 등록 품목을 보고 넣은 추정값이라 확인 필요 — 비슷한 정도가 0.6 미만이면 비워 둠.'])
         sheets.append((w, (16, 70, 8, 14, 28, 70, 10)))
+    if not check['changed']:
+        wb.remove(ws)
     for w, widths in sheets:
         for c, wd in zip('ABCDEFG', widths):
             w.column_dimensions[c].width = wd
@@ -2088,7 +1988,6 @@ def apply_items(ch, bk):
             bk.info.append('품목리스트에 이 매출처(' + names[0] + ') 품목이 없어 상품명 확인을 건너뜀')
         return
     t = _items['by_tr'][tr]
-    bk.customer = t['name']
     changed, suspect, new, regs = defaultdict(int), defaultdict(int), {}, {}
     for s in ('매출', '수수료', '광고'):
         for r in bk.rows[s]:
@@ -2119,7 +2018,7 @@ def apply_items(ch, bk):
     if changed:
         bk.info.append(f'상품명 {sum(changed.values())}줄을 아마란스 등록 이름으로 바꿈 (코드 {len({k[0] for k in changed})}개, {who}) — 품목확인 파일 참고')
     if new:
-        bk.notes.append(f'아마란스에 없는 품목 {len(new)}개 ({sum(new.values())}줄, {who}) — 업로드하면 미매핑으로 떠요. 미매핑 화면에서 등록하거나, 화면 위쪽 주황색 칸의 [미등록 품목 등록 파일]로 한꺼번에 품목 업로드')
+        bk.notes.append(f'아마란스에 없는 품목 {len(new)}개 ({sum(new.values())}줄, {who}) — 업로드하면 미매핑으로 떠요. 미매핑 화면에서 등록하거나, 상태줄 [품목등록] 파일로 한꺼번에 품목 업로드')
     if suspect:
         bk.notes.append(f'같은 상품코드인데 등록 이름과 많이 다른 줄 {sum(suspect.values())}줄 (코드 {len({k[0] for k in suspect})}개) — '
                         '다른 상품으로 바뀌었는지 확인해 주세요. 원본 이름 그대로 둠 (품목확인 파일의 확인필요 시트)')
@@ -2128,11 +2027,10 @@ def apply_items(ch, bk):
     else:
         bk.item_check = {'changed': [[k[0], k[1], k[2], n] for k, n in changed.items()],
                          'suspect': [[k[0], k[1], k[2], n] for k, n in suspect.items()],
-                         'new': [[k[0], k[1], n, regs[k][7], regs[k][8], regs[k][11], regs[k][12]] for k, n in new.items()],
-                         'register': [regs[k][:11] for k in new]}   # 품목 일괄 업로드 양식 11칸
+                         'new': [[k[0], k[1], n, regs[k][7], regs[k][8], regs[k][11], regs[k][12]] for k, n in new.items()]}
 
 
-def write_item_register(out, recs=None):
+def write_item_register(out):
     """이번 배치의 새 품목 → 아마란스 품목 일괄 업로드 양식 (1~3행 제목, 4행 비움, 5행부터)."""
     from openpyxl.styles import PatternFill
     yellow = PatternFill('solid', fgColor='FFF2CC')
@@ -2154,7 +2052,7 @@ def write_item_register(out, recs=None):
             ws.column_dimensions[openpyxl.utils.get_column_letter(j)].width = 18
         ws.column_dimensions['D'].width = 60
         ws.row_dimensions[3].height = 60
-    for i, rec in enumerate(sorted(_items['new'] if recs is None else recs, key=lambda x: (x[0], x[7], x[2])), start=DATA_START):   # 거래처 → 프로젝트 순
+    for i, rec in enumerate(_items['new'], start=DATA_START):
         for j, v in enumerate(rec[:11], start=1):
             c = ws.cell(i, j, v if v != '' else None)
             if j != 10:
@@ -2306,8 +2204,8 @@ def run_one(path, out_dir, extra, preloaded=None, companions=None):
         while os.path.exists(out):   # 같은 이름이 있으면 (2), (3)… 붙임
             out = os.path.join(out_dir, f'{base}_변환({n}).xlsx'); n += 1
         write(out, bk)
-        res.update(status='완료', channel=chl, group=bk.customer or chl, out=out, notes=bk.notes, info=bk.info, used=sorted(bk.used))
-        if bk.item_check and (bk.item_check['changed'] or bk.item_check['suspect']):   # 미등록 품목만 있으면 위쪽 [품목등록]에 모음 (12/11)
+        res.update(status='완료', channel=chl, out=out, notes=bk.notes, info=bk.info, used=sorted(bk.used))
+        if bk.item_check:
             res['side_out'] = write_item_check(os.path.join(out_dir, f'{base}_품목확인.xlsx'), ch, bk.item_check)
         for t in ('매출', '광고', '수수료'):
             rs = bk.rows[t]
@@ -2338,12 +2236,10 @@ def run_batch(paths, out_dir, extra, on_result=None, on_progress=None):
                 results[p] = r
                 continue
             if is_itemlist(wb0):                    # 같이 올린 아마란스 품목리스트
-                before = {k: len(v['rows']) for k, v in _items['by_tr'].items()}
                 n = read_itemlist(wb0, _items['by_tr'])
-                grp = next((v['name'] for k, v in _items['by_tr'].items() if len(v['rows']) != before.get(k, 0)), '')
                 _items['files'].append(p)
                 r = new_result(p)
-                r.update(status='보조', channel='품목리스트', group=grp, message=f'아마란스 품목리스트 {n}줄 — 상품명 확인에 사용')
+                r.update(status='보조', channel='품목리스트', message=f'아마란스 품목리스트 {n}줄 — 상품명 확인에 사용')
                 results[p] = r
                 continue
             words = fingerprint(wb0)
