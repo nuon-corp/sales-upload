@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-15 17:13'
+RULES_VERSION = '2026-12-16 10:42'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -365,7 +365,7 @@ def parse_kurly(wb, bk):
     '매출정산' 시트(구매확정 주문): 매출 = 주문금액 (컬리 쿠폰할인은 컬리 부담이라 안 뺌)
     '수수료' 시트: 수수료 = 공급가 / 부가세 (원본 값 그대로, 부분취소는 마이너스)
       → 11월 컬리 '판매수수료' 세금계산서 5,999,528 / 601,024와 같음. 상품명은 대표주문번호로 매출정산 시트에서 찾음
-    부가세 시트: 결제수단 정보가 없어서 전부 14(건별) — 확인 필요"""
+    부가세 시트: 결제수단 정보가 없어서 전부 14(건별)  (매출·쿠폰·부가세 모두 경영지원팀 확인 12/15)"""
     sws = next(w for w in wb if has(sheet_words(w), '개별주문번호') and has(sheet_words(w), '주문금액'))
     rows = list(sws.iter_rows(values_only=True))
     hi = find_header(rows, '개별주문번호', '주문금액')
@@ -402,6 +402,40 @@ def parse_kurly(wb, bk):
         bk.add('수수료', code, name, fs, fv)
     if missing:
         bk.info.append(f'수수료 {missing}줄은 매출정산 시트에 없는 주문(지난달 주문 부분취소 등)이라 상품명 대신 상품코드로 넣음')
+
+
+def parse_hyundai(wb, bk):
+    """현대홈쇼핑 특약매입 '홈쇼핑매입상세현황' (경영지원팀 12/16, 11월분)
+    매출 = 납품계(VAT제외) = 공급가, 부가세 = 공급가 × 10%
+    세금계산서가 팀(팀코드)별로 1장씩 발행 → 부가세 시트에 팀마다 과세(11) 1줄
+      (팀 공급가 합계 × 10% — 11월 세금계산서 267,696 / 26,770 · 643,600 / 64,360과 같음)
+    특약매입이라 수수료 없음"""
+    ws = next(w for w in wb if has(sheet_words(w), '납품계(VAT제외)'))
+    rows = list(ws.iter_rows(values_only=True))
+    hi = find_header(rows, '상품코드', '납품계(VAT제외)')
+    h = header_index(rows[hi])
+    teams = {}
+    for r in rows[hi + 1:]:
+        if not r or not r[h['상품코드']]:
+            continue                                   # 팀 계 · 페이지계 줄
+        sup = num(r[h['납품계(VAT제외)']])
+        if str(r[h['구분']] or '').strip() == '반출' and sup > 0:
+            sup = -sup                                 # 반출(반품)은 마이너스
+        taxable = r[h['과세구분']] != '면세'
+        vat = vat10(sup) if taxable else 0
+        bk.add('매출', r[h['상품코드']], r[h['상품명']], sup, vat)
+        key = (str(r[h['팀코드']] or ''), str(r[h['팀명']] or ''), taxable)
+        teams.setdefault(key, []).append(bk.rows['매출'][-1])
+    for key, lines in list(teams.items()):
+        taxable = key[2]
+        sup = sum(x[2] for x in lines)
+        vat = vat10(sup) if taxable else 0
+        bk.add_tax_row(TAX_INVOICE_CODE if taxable else '14', sup, vat)
+        lines[0][3] += vat - sum(x[3] for x in lines)   # 팀 첫 줄에서 부가세를 세금계산서 세액에 맞춤 (공급가는 그대로)
+        teams[key] = sup
+    bk.info.append('세금계산서 매출 — 부가세 시트는 팀별 ' + ' / '.join(f'{n} {sp:,}' for (c, n, t), sp in teams.items()) + f' ({TAX_NAME[TAX_INVOICE_CODE]} {TAX_INVOICE_CODE})')
+    if any(not t for (_, _, t) in teams):
+        bk.notes.append('면세 상품이 있음 — 부가세 시트 과세구분 확인 필요')
 
 
 def parse_gs(wb, bk):
@@ -1819,7 +1853,7 @@ CHANNEL_LIST = [
     ('쿠팡 주식회사(로켓배송)', None, ''),
     ('롯데닷컴-롯데쇼핑(주)e커머스사업본부', '롯데ON', ''),
     ('(주)우리홈쇼핑', '우리홈쇼핑', ''),
-    ('(주)현대홈쇼핑', None, ''),
+    ('(주)현대홈쇼핑', '현대홈쇼핑', '특약매입 · 팀별 세금계산서'),
     ('(주)에스에스지닷컴', None, ''),
     ('네이버파이낸셜(주)', 'API', ''),
     ('(주)카카오', None, ''),
@@ -1878,7 +1912,7 @@ CHANNEL_LIST = [
 RAW_PENDING = {'CJ온스타일'}   # 공영·우리홈쇼핑 9월 원본(11/12), 오늘의집 11월 원본(12/03) 확인 완료
 
 # 원본으로 규칙은 만들었지만 경영지원팀 업로드 기준과 아직 대조 못 한 매출처 — '경영지원팀 확인 중' 표시.
-RULE_PENDING = {'마켓컬리', 'KG이니시스', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
+RULE_PENDING = {'현대홈쇼핑', 'KG이니시스', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
 
 # 변환 규칙은 있지만 화면 목록에서 숨길 것
 CHANNEL_HIDE = set()
@@ -1887,6 +1921,7 @@ CHANNELS = [
     # (이름, 판별 함수, 변환 함수)
     ('SK스토아', lambda w: has(w, '위수탁수수료(공급가)'), parse_sk),
     ('마켓컬리', lambda w: has(w, '개별주문번호') and has(w, '딜코드'), parse_kurly),
+    ('현대홈쇼핑', lambda w: has(w, '납품계(VAT제외)') and has(w, '매입방법'), parse_hyundai),
     ('KG이니시스', lambda w: has(w, '상점MID') and has(w, 'M포인트수수료'), parse_kg),
     ('KG모빌리언스', lambda w: has(w, '서비스ID') and has(w, '수수료(공급가+부가세)'), parse_mobilians),
     ('GS홈쇼핑', lambda w: has(w, '지급예정액') and has(w, '시스템재고'), parse_gs),
