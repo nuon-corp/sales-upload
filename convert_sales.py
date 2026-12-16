@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-16 10:55'
+RULES_VERSION = '2026-12-16 13:18'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -2225,6 +2225,8 @@ def read_invoices(wb):
     for r in rows[hi + 1:]:
         if not r or r[h['합계금액']] in (None, ''):
             continue
+        if not str(r[h['거래처명']] or '').strip() or any(str(c).strip() == '합계' for c in r if c is not None):
+            continue                                   # 맨 아래 합계 줄
         if '구분' in h and r[h['구분']] not in (None, '', '매입'):
             continue
         _invoices['rows'].append({'name': str(r[h['거래처명']] or ''), 'date': str(r[h['작성일']] or '')[:10],
@@ -2249,7 +2251,7 @@ def apply_invoice(ch, bk):
     cands = [v for v in _invoices['rows'] if v['total'] == total and not v['used']]
     if len(cands) > 1:   # 같은 금액이 여럿이면 거래처명이 매출처명과 겹치는 것
         names = [_corp(n) for n, rule, _ in CHANNEL_LIST if rule == ch] + [_corp(ch)]
-        named = [v for v in cands if any(_corp(v['name'])[:2] in n or n[:2] in _corp(v['name']) for n in names if n)]
+        named = [v for v in cands if _corp(v['name']) and any(_corp(v['name'])[:2] in n or n[:2] in _corp(v['name']) for n in names if n)]
         cands = named or cands
     if len(cands) != 1:
         bk.info.append(f'세금계산서 중 수수료 합계({total:,}원)와 같은 게 ' + ('여러 개라 못 고름' if cands else '없음') + ' — 수수료 부가세는 그대로')
