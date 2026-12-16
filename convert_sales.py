@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-16 13:21'
+RULES_VERSION = '2026-12-16 15:58'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -437,6 +437,54 @@ def parse_hyundai(wb, bk):
     bk.info.append('세금계산서 매출 — 부가세 시트는 팀별 ' + ' / '.join(f'{n} {sp:,}' for (c, n, t), sp in teams.items()) + f' ({TAX_NAME[TAX_INVOICE_CODE]} {TAX_INVOICE_CODE})')
     if any(not t for (_, _, t) in teams):
         bk.notes.append('면세 상품이 있음 — 부가세 시트 과세구분 확인 필요')
+
+
+NPAY_VAT_COLS = {'신용카드 매출전표': '17', '현금영수증(소득공제)': '31', '현금영수증(지출증빙)': '31',
+                 '현금영수증(발행 제외)': '14', '기타': '14'}
+
+
+def parse_npay(wb, bk):
+    """네이버페이 주문형 가맹점 정산내역 (자사몰·살림백서·살림백서 제로 등 계정 공통, 경영지원팀 12/16)
+    '매출액&수수료' 시트: 매출 = 정산기준금액, 수수료 = 수수료(마이너스 → 양수)
+    'vat내역' 시트: 신용카드 매출전표 17 / 현금영수증(소득공제·지출증빙) 31 / 발행 제외·기타 14
+    매출 − 수수료 (+ 혜택금액) = 정산예정금액"""
+    ws = next(w for w in wb if has(sheet_words(w), '정산기준금액') and has(sheet_words(w), '상품주문번호'))
+    rows = list(ws.iter_rows(values_only=True))
+    hi = find_header(rows, '정산기준금액', '정산예정금액')
+    h = header_index(rows[hi])
+    sale_t = settle = benefit = 0
+    for r in rows[hi + 1:]:
+        if not r or not r[h['상품주문번호']]:
+            continue
+        sale, fee = num(r[h['정산기준금액']]), -num(r[h['수수료']])
+        name = r[h['상품명']] or '상품'
+        bk.add_gross('매출', None, name, sale)
+        bk.add_gross('수수료', None, name, fee)
+        sale_t += sale
+        benefit += num(r[h['혜택금액']]) if '혜택금액' in h else 0
+        settle += num(r[h['정산예정금액']])
+    fee_t = sum(x[2] + x[3] for x in bk.rows['수수료'])
+    if sale_t - fee_t + benefit != settle:
+        bk.notes.append(f'정산기준금액 − 수수료 + 혜택금액({sale_t - fee_t + benefit:,})이 정산예정금액({settle:,})과 다름 — 확인 필요')
+    if benefit:
+        bk.notes.append(f'혜택금액 {benefit:,}원이 있음 — 매출·수수료 처리 확인 필요 (지금은 반영 안 함)')
+    vws = next((w for w in wb if has(sheet_words(w), '과세매출금액') and has(sheet_words(w), '신용카드 매출전표')), None)
+    if vws is None:
+        bk.notes.append('vat내역 시트가 없음 — 네이버페이 부가세 내역을 같은 파일에 시트로 넣어 주세요 (이번엔 전부 17로 넣음)')
+        bk.add_tax_gross('17', sale_t)
+        return
+    vrows = list(vws.iter_rows(values_only=True))
+    vi = find_header(vrows, '과세매출금액', '신용카드 매출전표')
+    vh = header_index(vrows[vi])
+    vdata = [r for r in vrows[vi + 1:] if r and r[vh['과세매출금액']] not in (None, '')]
+    for col, code in NPAY_VAT_COLS.items():
+        if col in vh:
+            bk.add_tax_gross(code, sum(num(r[vh[col]]) for r in vdata))
+    vtot = sum(num(r[vh['과세매출금액']]) for r in vdata)
+    if any(num(r[vh['면세매출금액']]) for r in vdata if '면세매출금액' in vh):
+        bk.notes.append('vat내역에 면세매출이 있음 — 처리 규칙 확인 필요')
+    if vtot != sale_t:
+        bk.notes.append(f'정산기준금액 합계({sale_t:,})와 vat내역 과세매출({vtot:,})이 다름 — 같은 계정·기간 파일인지 확인')
 
 
 def parse_gs(wb, bk):
@@ -1864,7 +1912,7 @@ CHANNEL_LIST = [
     ('Qoo10(큐텐)', None, ''),
     ('주식회사 레브잇(올웨이즈)', '올웨이즈', ''),
     ('(주)버킷플레이스', '오늘의집', ''),
-    ('네이버페이(자사몰)', None, ''),
+    ('네이버페이(자사몰)', '네이버페이', ''),
     ('지마켓-지마켓(프로클)', 'G마켓', ''),
     ('지마켓-옥션(프로클)', '옥션', ''),
     ('(주)지에스리테일홈쇼핑', 'GS홈쇼핑', ''),
@@ -1877,8 +1925,10 @@ CHANNEL_LIST = [
     ('(주)카카오_살림백서(카카오톡스토어)', '카카오', ''),
     ('(주)카카오_살림백서(선물하기)', '카카오', '선물하기 부가세 시트 같이 넣기'),
     ('(주)카카오_살림백서(톡체크아웃)', '카카오 톡체크아웃', '자사몰 톡체크아웃'),
-    ('네이버페이(살림백서)_np_hsuwx956659', None, ''),
-    ('네이버페이(살림백서_np_fvctr791550)', None, ''),
+    ('네이버페이(살림백서)_np_hsuwx956659', '네이버페이', ''),
+    ('네이버페이(살림백서_np_fvctr791550)', '네이버페이', ''),
+    ('네이버페이(살림백서 제로)', '네이버페이', ''),
+    ('네이버페이(살림백서 제로)_충전형', '네이버페이', '개설 예정'),
     ('(주) 엘지씨엔에스', '(주) 엘지씨엔에스', ''),
     ('넛지헬스케어(주)', '넛지헬스케어캐시딜', ''),
     ('네이버파이낸셜(주)_아우페', 'API', ''),
@@ -1913,7 +1963,7 @@ CHANNEL_LIST = [
 RAW_PENDING = {'CJ온스타일'}   # 공영·우리홈쇼핑 9월 원본(11/12), 오늘의집 11월 원본(12/03) 확인 완료
 
 # 원본으로 규칙은 만들었지만 경영지원팀 업로드 기준과 아직 대조 못 한 매출처 — '경영지원팀 확인 중' 표시.
-RULE_PENDING = {'현대홈쇼핑', 'KG이니시스', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
+RULE_PENDING = {'네이버페이', '현대홈쇼핑', 'KG이니시스', 'NS홈쇼핑', '카카오 톡체크아웃', '알리익스프레스', '삼성웰스토리', '복지샵', '티앤케이팩토리', '제이슨딜', '옥션', '쇼핑엔티', '홈앤쇼핑', '쿠팡'}
 
 # 변환 규칙은 있지만 화면 목록에서 숨길 것
 CHANNEL_HIDE = set()
@@ -1922,6 +1972,7 @@ CHANNELS = [
     # (이름, 판별 함수, 변환 함수)
     ('SK스토아', lambda w: has(w, '위수탁수수료(공급가)'), parse_sk),
     ('마켓컬리', lambda w: has(w, '개별주문번호') and has(w, '딜코드'), parse_kurly),
+    ('네이버페이', lambda w: has(w, '정산기준금액') and has(w, '세금신고기준일') and has(w, '상품주문번호'), parse_npay),
     ('현대홈쇼핑', lambda w: has(w, '납품계(VAT제외)') and has(w, '매입방법'), parse_hyundai),
     ('KG이니시스', lambda w: has(w, '상점MID') and has(w, 'M포인트수수료'), parse_kg),
     ('KG모빌리언스', lambda w: has(w, '서비스ID') and has(w, '수수료(공급가+부가세)'), parse_mobilians),
