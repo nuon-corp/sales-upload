@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-16 10:42'
+RULES_VERSION = '2026-12-16 10:55'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -423,7 +423,8 @@ def parse_hyundai(wb, bk):
             sup = -sup                                 # 반출(반품)은 마이너스
         taxable = r[h['과세구분']] != '면세'
         vat = vat10(sup) if taxable else 0
-        bk.add('매출', r[h['상품코드']], r[h['상품명']], sup, vat)
+        # 상품코드 칸은 비움 (경영지원팀 12/16: 현대홈쇼핑은 상품명으로만 품목관리) — 코드는 숨은 키로만
+        bk.add('매출', None, r[h['상품명']], sup, vat, key=r[h['상품코드']])
         key = (str(r[h['팀코드']] or ''), str(r[h['팀명']] or ''), taxable)
         teams.setdefault(key, []).append(bk.rows['매출'][-1])
     for key, lines in list(teams.items()):
