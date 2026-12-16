@@ -21,7 +21,7 @@ import openpyxl
 
 # 규칙을 고치면 이 날짜·시간도 바꿔 주세요 — 웹 화면 위쪽에 표시돼서 어떤 버전으로 변환했는지 알 수 있어요.
 # 바뀐 내용은 깃헙 커밋 기록(convert_sales.py → History)에 남아요.
-RULES_VERSION = '2026-12-16 13:18'
+RULES_VERSION = '2026-12-16 13:21'
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(BASE, '데이터 업로드 양식.xlsx')
@@ -2240,6 +2240,28 @@ def _corp(t):
     return re.sub(r'\(주\)|（주）|㈜|주식회사|유한책임회사|유한회사|\s|\(|\)|（|）', '', t)
 
 
+def _invoice_combo(ch, total):
+    """같은 거래처(매출처명과 겹치는) 세금계산서 2~6장 중 합계금액 합이 수수료 합계와 같은 조합 하나. 여러 개면 None."""
+    from itertools import combinations
+    names = [_corp(n) for n, rule, _ in CHANNEL_LIST if rule == ch] + [_corp(ch)]
+    by_vendor = {}
+    for v in _invoices['rows']:
+        c = _corp(v['name'])
+        if v['used'] or not c or not any(c[:2] in n or n[:2] in c for n in names if n):
+            continue
+        by_vendor.setdefault(v['name'], []).append(v)
+    found = []
+    for vs in by_vendor.values():
+        vs = vs[:14]
+        for k in range(2, min(6, len(vs)) + 1):
+            for combo in combinations(vs, k):
+                if sum(v['total'] for v in combo) == total:
+                    found.append(combo)
+            if found:
+                break
+    return list(found[0]) if len(found) == 1 else None
+
+
 def apply_invoice(ch, bk):
     """수수료 합계와 합계금액이 같은 세금계산서로 수수료 시트 부가세 맞춤."""
     if not _invoices['rows'] or not bk.rows['수수료']:
@@ -2253,6 +2275,18 @@ def apply_invoice(ch, bk):
         names = [_corp(n) for n, rule, _ in CHANNEL_LIST if rule == ch] + [_corp(ch)]
         named = [v for v in cands if _corp(v['name']) and any(_corp(v['name'])[:2] in n or n[:2] in _corp(v['name']) for n in names if n)]
         cands = named or cands
+    if not cands:   # 한 장으로 안 맞으면: 같은 거래처 세금계산서 여러 장을 합쳐서 수수료 합계와 같은 조합 찾기
+        combo = _invoice_combo(ch, total)
+        if combo:
+            for v in combo:
+                v['used'] = True
+            diff = sum(v['vat'] for v in combo) - sum(x[3] for x in rows)
+            what = ' + '.join(f"'{v['item'][:15]}' {v['total']:,}" for v in combo)
+            if diff:
+                shift_vat(rows, diff)
+            bk.info.append(f"수수료 부가세를 세금계산서 {len(combo)}장 합계와 맞춤 — {combo[0]['name']} {what}"
+                           + (f' (첫 줄 {diff:+}원)' if diff else ''))
+            return
     if len(cands) != 1:
         bk.info.append(f'세금계산서 중 수수료 합계({total:,}원)와 같은 게 ' + ('여러 개라 못 고름' if cands else '없음') + ' — 수수료 부가세는 그대로')
         return
